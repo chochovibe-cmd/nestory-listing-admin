@@ -2228,6 +2228,47 @@ textarea {
   margin: 8px 0 10px;
 }
 
+.lib-row.has-cost-panel { border-bottom: none; }
+.gpt-cost-panel { padding: 0 0 12px; border-bottom: 1px solid var(--border-soft); }
+.gpt-cost-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px 14px;
+}
+.gpt-cost-cell { display: flex; align-items: center; gap: 6px; }
+.gpt-cost-cell > span:first-child {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.gpt-cost-cell input[type="text"] {
+  width: 84px;
+  flex: none;
+  min-height: 36px;
+  padding: 6px 8px;
+  font-size: 13px;
+  text-align: right;
+}
+.gpt-cost-cell.is-missing input[type="text"] { border-color: var(--warn); }
+.gpt-cost-cell.is-invalid input[type="text"] { border-color: var(--danger); }
+.gpt-cost-head, .gpt-cost-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.gpt-cost-head { margin-bottom: 8px; }
+.gpt-cost-foot { margin-top: 8px; }
+.gpt-cost-head input[type="text"] { width: 96px; min-height: 36px; padding: 6px 8px; }
+
+@media (max-width: 959px) {
+  .gpt-cost-grid { grid-template-columns: 1fr; }
+  .gpt-cost-cell input[type="text"], .gpt-cost-head input[type="text"] { min-height: 44px; font-size: 16px; }
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

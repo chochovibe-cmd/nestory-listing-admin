@@ -32,7 +32,13 @@ function parse(csv) {
   return rows;
 }
 let passed = 0;
-const check = (name, fn) => { fn(); passed++; console.log(`  ✓ ${name}`); };
+const pendingChecks = [];
+const check = (name, fn) => {
+  const result = fn();
+  if (result && typeof result.then === "function") {
+    pendingChecks.push(result.then(() => { passed++; console.log(`  ✓ ${name}`); }));
+  } else { passed++; console.log(`  ✓ ${name}`); }
+};
 
 check("BOM、CRLF、固定表頭、全欄雙引號、引號跳脫與格內換行", () => {
   const csv = buildGptRawCsv([base("abcdefgh")]);
@@ -150,7 +156,7 @@ check("GPT 清單查詢投影欄位精簡、confidence aliases 明確、健康�
   assert.match(gptPage, /capture_client_meta:raw_capture->client_meta/);
   assert.match(gptPage, /capture_server:raw_capture->server/);
   assert.match(gptPage, /\.select\("id, draft_id, image_type, sort_order, processed_file_url, original_file_url"\)/);
-  assert.match(gptPage, /\.select\("id, draft_id, sort_order, cny_price, cost_is_inherited"\)/);
+  assert.match(gptPage, /\.select\("id, draft_id, sort_order, cny_price, cost_is_inherited, option1_value, option2_value, option3_value"\)/);
   const csv = read("src/lib/csv/gptRawExport.ts");
   assert.match(csv, /export type GptRawListItem/);
   assert.match(csv, /export function gptPriceWarningsFromCosts\(/);
@@ -303,4 +309,81 @@ check("GPT CDN：批次準備與最終 CSV 分離，無圖片 DB 寫入或刪除
   assert.match(list, /start \+= plan.batchSize/);
 });
 
+const costFill = await import(pathToFileURL(path.join(root, "src/lib/csv/gptCostFill.ts")).href);
+check("手填成本：全形／貨幣符號正規化與邊界驗證", () => {
+  assert.equal(costFill.normalizeCny("  ￥１２３．４０  "), "123.40");
+  assert.equal(costFill.normalizeCny("¥１２。５"), "12.5");
+  assert.equal(costFill.parseCny("￥１２３．４０"), 123.4);
+  for (const value of ["", "   ", "0.01", "-2", "1.001", "1000000", "abc"]) {
+    assert.equal(costFill.parseCny(value), null, `invalid CNY: ${value}`);
+  }
+  assert.equal(costFill.parseCny("0.02"), 0.02);
+  assert.equal(costFill.parseCny("999999"), 999999);
+});
+check("手填成本：空白與相同值不送，只送有效的實際變更", () => {
+  assert.deepEqual(costFill.getCostChanges([
+    { id: "a", cny_price: null }, { id: "b", cny_price: 12 }, { id: "c", cny_price: 5 }
+  ], { a: "", b: "12.00", c: "6" }), {
+    changes: [{ variantId: "c", cny: 6 }], invalid: false
+  });
+  assert.deepEqual(costFill.getCostChanges([{ id: "x", cny_price: null }], { x: "bad" }), {
+    changes: [], invalid: true
+  });
+});
+check("手填成本：確認旗標消除來源提醒、空成本提醒仍顯示，CSV 欄位取得款式成本", () => {
+  assert.equal(gptPriceWarningsFromCosts("needs_confirmation", 12, [2, 3], true), "");
+  assert.equal(gptPriceWarningsFromCosts("needs_confirmation", 12, [2, null], true), "部分款式沒抓到成本");
+  const rows = parse(buildGptRawCsv([base("filled", { product_variants: [
+    { id: "v1", sort_order: 0, option1_name: "顏色", option1_value: "藍", option2_value: null, option3_value: null, cny_price: 23.5 }
+  ] })]));
+  assert.equal(rows[1][20], "23.5");
+  assert.equal(rows[1][14], "藍");
+});
+
+const costSave = await import(pathToFileURL(path.join(root, "src/lib/csv/gptCostSave.ts")).href);
+check("手填成本 API 流程：外商品款式、封存與已上架整批拒絕且零寫入", async () => {
+  async function run(draft, variants) {
+    const writes = [];
+    const repo = {
+      getDraft: async () => ({ data: draft }),
+      getVariants: async (_id, ids) => ({ data: ids ? variants.filter((v) => ids.includes(v.id)) : variants }),
+      updateCost: async (...args) => { writes.push(args); return { data: [{ id: args[0] }], error: null }; },
+      updateRawCapture: async () => { writes.push(["raw"]); return { error: null }; }
+    };
+    return { result: await costSave.saveGptCostsWorkflow(repo, { draftId: "d1", costs: [{ variantId: "v1", cny: 8 }], userId: "owner", canReview: false }), writes };
+  }
+  const own = { id: "d1", created_by: "owner", status: "pending_input", gpt_handoff_at: "now", shopify_product_id: null, raw_capture: {} };
+  const foreign = await run(own, [{ id: "v2", draft_id: "d1", cny_price: null }]);
+  assert.equal(foreign.result.ok, false); assert.equal(foreign.writes.length, 0);
+  for (const draft of [{ ...own, status: "archived" }, { ...own, shopify_product_id: "shopify" }]) {
+    const rejected = await run(draft, [{ id: "v1", draft_id: "d1", cny_price: null }]);
+    assert.equal(rejected.result.ok, false); assert.equal(rejected.writes.length, 0);
+  }
+});
+check("手填成本 API 流程：全填才確認並保留 raw_capture，部分填不確認", async () => {
+  async function run(variants, raw_capture) {
+    const writes = [], draft = { id: "d1", created_by: "owner", status: "pending_input", gpt_handoff_at: "now", shopify_product_id: null, raw_capture };
+    const repo = {
+      getDraft: async () => ({ data: draft }),
+      getVariants: async (_id, ids) => ({ data: ids ? variants.filter((v) => ids.includes(v.id)) : variants }),
+      updateCost: async (id, draftId, cny) => {
+        writes.push({ id, draftId, cny });
+        variants.find((variant) => variant.id === id && variant.draft_id === draftId).cny_price = cny;
+        return { data: [{ id }], error: null };
+      },
+      updateRawCapture: async (_id, value) => { writes.push({ rawCapture: value }); return { error: null }; }
+    };
+    const result = await costSave.saveGptCostsWorkflow(repo, { draftId: "d1", costs: [{ variantId: "v1", cny: 8 }], userId: "owner", canReview: false });
+    return { result, writes };
+  }
+  const raw = { client_meta: { keep: true }, server: { keep: "also" } };
+  const complete = await run([{ id: "v1", draft_id: "d1", cny_price: null }, { id: "v2", draft_id: "d1", cny_price: 9 }], raw);
+  assert.deepEqual(complete.result, { ok: true, saved: 1, confirmed: true });
+  assert.deepEqual(complete.writes[1].rawCapture, { ...raw, server: { ...raw.server, variant_price_confirmed_at: complete.writes[1].rawCapture.server.variant_price_confirmed_at, variant_price_confirmed_by: "owner" } });
+  const partial = await run([{ id: "v1", draft_id: "d1", cny_price: null }, { id: "v2", draft_id: "d1", cny_price: null }], raw);
+  assert.deepEqual(partial.result, { ok: true, saved: 1, confirmed: false });
+  assert.equal(partial.writes.length, 1);
+});
+
+await Promise.all(pendingChecks);
 console.log(`PASS: ${passed} GPT-HANDOFF checks`);

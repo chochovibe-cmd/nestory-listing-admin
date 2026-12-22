@@ -370,7 +370,7 @@ await check("交給 GPT 列表接線（CSV 不改）", () => {
   const page = read("src/app/drafts/new/page.tsx");
   assert.ok(page.includes("capture_client_meta:raw_capture->client_meta"), "page 查詢缺 capture_client_meta");
   assert.ok(page.includes("capture_server:raw_capture->server"), "page 查詢缺 capture_server");
-  assert.match(page, /select\("id, draft_id, sort_order, cny_price, cost_is_inherited"\)/);
+  assert.match(page, /select\("id, draft_id, sort_order, cny_price, cost_is_inherited, option1_value, option2_value, option3_value"\)/);
   const exp = read("src/lib/csv/gptRawExport.ts");
   assert.match(exp, /capture_client_meta:\s*unknown/);
   assert.match(exp, /capture_server:\s*unknown/);

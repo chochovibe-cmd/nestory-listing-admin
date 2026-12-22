@@ -1,4 +1,5 @@
 import type { ProductDraft, ProductImage, ProductVariantRow } from "@/types/domain";
+import { isVariantPriceConfirmed } from "@/lib/shopify/publishReadiness";
 
 export interface GptRawProduct extends ProductDraft {
   product_images: ProductImage[];
@@ -17,7 +18,7 @@ export type GptRawListItem = Pick<ProductDraft,
   product_images: Pick<ProductImage,
     "id" | "draft_id" | "image_type" | "sort_order" | "processed_file_url" | "original_file_url"
   >[];
-  product_variants: Pick<ProductVariantRow, "id" | "draft_id" | "sort_order" | "cny_price" | "cost_is_inherited">[];
+  product_variants: Pick<ProductVariantRow, "id" | "draft_id" | "sort_order" | "cny_price" | "cost_is_inherited" | "option1_value" | "option2_value" | "option3_value">[];
 };
 
 export const GPT_RAW_HEADERS = [
@@ -70,17 +71,19 @@ export function gptPriceWarnings(product: GptRawProduct): string {
   return gptPriceWarningsFromCosts(
     captureMetadata(product).confidence,
     product.cny_price,
-    product.product_variants.map((variant) => variant.cny_price)
+    product.product_variants.map((variant) => variant.cny_price),
+    isVariantPriceConfirmed(product.raw_capture)
   );
 }
 
 export function gptPriceWarningsFromCosts(
   confidence: string | null | undefined,
   productCost: number | null | undefined,
-  variantCosts: Array<number | null | undefined>
+  variantCosts: Array<number | null | undefined>,
+  confirmed = false
 ): string {
   const warnings: string[] = [];
-  if (["needs_confirmation", "conflict", "display_only", "unknown"].includes(confidence ?? "")) {
+  if (!confirmed && ["needs_confirmation", "conflict", "display_only", "unknown"].includes(confidence ?? "")) {
     warnings.push("來源價格需確認");
   }
   if (variantCosts.length) {

@@ -1,12 +1,15 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/Button";
 import { showToast } from "@/components/Toast";
 import { gptPriceWarningsFromCosts, type GptRawListItem } from "@/lib/csv/gptRawExport";
 import { assessCaptureHealth } from "@/lib/import/captureHealth";
 import { undoArchiveDrafts, UNDO_TOAST_MS } from "@/lib/drafts/quickUndo";
+import { GptCostPanel } from "@/components/listing/GptCostPanel";
+import { costInput, getCostChanges, type CostChange } from "@/lib/csv/gptCostFill";
+import { isVariantPriceConfirmed } from "@/lib/shopify/publishReadiness";
 
 function timestamp(value?: string | null) {
   if (!value) return "";
@@ -19,15 +22,25 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
   const router = useRouter();
   const [exported, setExported] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState<"export" | "archive" | "send" | null>(null);
+  const [busy, setBusy] = useState<"export" | "archive" | "send" | "cost" | null>(null);
   const [cdnProgress, setCdnProgress] = useState<{ done: number; total: number } | null>(null);
   const pendingSelectRef = useRef<Set<string> | null>(null);
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [costInputs, setCostInputs] = useState<Record<string, string>>({});
+  const [costOverrides, setCostOverrides] = useState<Record<string, number>>({});
+  const [confirmedOverrides, setConfirmedOverrides] = useState<Record<string, string>>({});
+  const [openPanels, setOpenPanels] = useState<Record<string, boolean>>({});
+  const [savingId, setSavingId] = useState<string | null>(null);
   // Keep the download result visible immediately while the server refresh catches up.
-  const current = useMemo(() => products.filter((p) => !hidden.has(p.id)).map((p) =>
-    overrides[p.id] ? { ...p, gpt_exported_at: overrides[p.id] } : p
-  ), [products, hidden, overrides]);
+  const current = useMemo(() => products.filter((p) => !hidden.has(p.id)).map((p) => ({
+    ...p,
+    gpt_exported_at: overrides[p.id] ?? p.gpt_exported_at,
+    capture_server: confirmedOverrides[p.id] ? { ...(p.capture_server as Record<string, unknown>), variant_price_confirmed_at: confirmedOverrides[p.id] } : p.capture_server,
+    product_variants: p.product_variants.map((variant) => costOverrides[variant.id] === undefined ? variant : {
+      ...variant, cny_price: costOverrides[variant.id], cost_is_inherited: false
+    })
+  })), [products, hidden, overrides, costOverrides, confirmedOverrides]);
   const rows = current.filter((p) => Boolean(p.gpt_exported_at) === exported);
   const ids = rows.filter((p) => selected.has(p.id)).map((p) => p.id);
   const N = captureUnsentIds.length;
@@ -43,7 +56,40 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
     }
     setSelected(new Set());
   }, [exported, products]);
-  useEffect(() => { setOverrides({}); setHidden(new Set()); }, [products]);
+  useEffect(() => { setOverrides({}); setHidden(new Set()); setCostOverrides({}); setConfirmedOverrides({}); }, [products]);
+
+  async function saveCosts(product: GptRawListItem, changes: CostChange[]) {
+    setSavingId(product.id);
+    try {
+      const response = await fetch("/api/drafts/gpt-costs", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ draftId: product.id, costs: changes })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "請稍後再試");
+      setCostOverrides((prev) => ({ ...prev, ...Object.fromEntries(changes.map((change) => [change.variantId, change.cny])) }));
+      if (payload.confirmed) setConfirmedOverrides((prev) => ({ ...prev, [product.id]: new Date().toISOString() }));
+      setCostInputs((prev) => {
+        const next = { ...prev };
+        for (const variant of product.product_variants) delete next[variant.id];
+        return next;
+      });
+      setOpenPanels((prev) => ({ ...prev, [product.id]: true }));
+      showToast(`已儲存 ${payload.saved} 款成本${product.gpt_exported_at ? "，要重新匯出 CSV 才會更新" : ""}`, "success");
+      return true;
+    } catch (error) {
+      showToast(`儲存失敗：${error instanceof Error ? error.message : "請稍後再試"}`, "error");
+      return false;
+    } finally { setSavingId(null); }
+  }
+
+  async function saveProductCosts(product: GptRawListItem) {
+    const { changes, invalid } = getCostChanges(product.product_variants, costInputs);
+    if (busy || invalid || !changes.length) return;
+    setBusy("cost");
+    try { await saveCosts(product, changes); }
+    finally { setBusy(null); }
+  }
 
   async function sendAllCaptures() {
     if (!N || busy) return;
@@ -71,10 +117,18 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
 
   async function exportCsv() {
     if (!ids.length || busy) return;
+    const pending = rows.filter((p) => selected.has(p.id)).map((product) => ({ product, ...getCostChanges(product.product_variants, costInputs) }));
+    if (pending.some((item) => item.invalid)) {
+      showToast("有成本數字不正確，請先修正", "error");
+      return;
+    }
     setBusy("export");
     setCdnProgress(null);
     try {
       if (ids.length > 100) throw new Error("一次最多匯出 100 件");
+      for (const item of pending) {
+        if (item.changes.length && !await saveCosts(item.product, item.changes)) return;
+      }
       const requestExport = async (body: Record<string, unknown>) => {
         const res = await fetch("/api/exports/gpt-raw", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -185,13 +239,16 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
       const image = [...(p.product_images ?? [])].filter((i) => i.image_type === "main").sort((a, b) => a.sort_order - b.sort_order)[0];
       const imageUrl = image?.processed_file_url || image?.original_file_url;
       const variants = p.product_variants ?? [];
+      const missing = variants.filter((v) => v.cny_price == null || v.cny_price <= 0.01).length;
+      const panelOpen = variants.length > 0 && (openPanels[p.id] ?? (!exported && missing > 0));
       const costs = (variants.length ? variants.map((v) => v.cny_price) : [p.cny_price]).filter((v): v is number => typeof v === "number" && v > 0.01);
       const min = Math.min(...costs), max = Math.max(...costs);
       const title = p.original_title || p.taobao_title || "";
       const warnings = gptPriceWarningsFromCosts(
         p.server_price_confidence ?? p.client_price_confidence,
         p.cny_price,
-        variants.map((v) => v.cny_price)
+        variants.map((v) => v.cny_price),
+        isVariantPriceConfirmed({ server: p.capture_server })
       );
       const captureHealth = assessCaptureHealth({
         rawCapture: { client_meta: p.capture_client_meta, server: p.capture_server },
@@ -203,7 +260,7 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
         detailImageCount: (p.product_images ?? []).filter((item) => item.image_type === "detail").length,
         shopifyProductId: null
       });
-      return <div className="lib-row" key={p.id}>
+      return <Fragment key={p.id}><div className={`lib-row${panelOpen ? " has-cost-panel" : ""}`}>
         <input className="rc-checkbox" type="checkbox" aria-label={`選取 ${title}`} checked={selected.has(p.id)} disabled={Boolean(busy)} onChange={() => setSelected((prev) => { const next = new Set(prev); if (next.has(p.id)) next.delete(p.id); else next.add(p.id); return next; })} />
         {imageUrl ? <img className="lib-thumb" style={{ width: 48, height: 48 }} src={imageUrl} alt="" /> : <span className="lib-thumb lib-thumb--empty" style={{ width: 48, height: 48 }}>—</span>}
         <div className="lib-body">
@@ -215,8 +272,16 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
             </span> : null}
           </div>
         </div>
-        <div className="lib-actions"><a className="mini-btn" href={`/drafts/new?draft=${p.id}`}>回輸入區</a></div>
-      </div>;
+        <div className="lib-actions">
+          {variants.length > 0 && <button type="button" className="mini-btn" disabled={Boolean(busy)} aria-expanded={panelOpen} aria-controls={`gpt-cost-${p.id}`} onClick={() => setOpenPanels((prev) => ({ ...prev, [p.id]: !panelOpen }))}>{panelOpen ? "收合成本" : missing ? `填成本（${missing} 空）` : "改成本"}</button>}
+          <a className="mini-btn" href={`/drafts/new?draft=${p.id}`}>回輸入區</a>
+        </div>
+      </div>
+      {panelOpen && <GptCostPanel product={p} inputs={costInputs} busy={Boolean(busy)} saving={savingId === p.id}
+        onChange={(id, value) => setCostInputs((prev) => ({ ...prev, [id]: value }))}
+        onFill={(value) => setCostInputs((prev) => ({ ...prev, ...Object.fromEntries(variants.filter((variant) => !costInput(variant, prev).trim()).map((variant) => [variant.id, String(value)])) }))}
+        onSave={() => void saveProductCosts(p)} />}
+      </Fragment>;
     })}
   </>;
 }

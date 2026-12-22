@@ -155,7 +155,7 @@ export default async function NewDraftPage({
       .select("id, draft_id, image_type, sort_order, processed_file_url, original_file_url")
       .in("image_type", ["main", "detail"]).in("draft_id", gptIds).order("sort_order").order("id").range(from, to)),
     fetchAllRows((from, to) => supabase.from("product_variants")
-      .select("id, draft_id, sort_order, cny_price, cost_is_inherited")
+      .select("id, draft_id, sort_order, cny_price, cost_is_inherited, option1_value, option2_value, option3_value")
       .in("draft_id", gptIds).order("sort_order").order("id").range(from, to))
   ]) : [{ data: [] }, { data: [] }];
   const gptProducts: GptRawListItem[] = gptDrafts.map((draft) => ({ ...draft,

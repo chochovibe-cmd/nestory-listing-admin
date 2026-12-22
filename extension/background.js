@@ -12,8 +12,6 @@ var CAPTURE_FILES = [
   "lib/adapters/generic.js",
   "lib/adapters/shopee.js",
   "lib/adapters/taobao.js",
-  "lib/interactSku.js",
-  "lib/autoScroll.js",
   "lib/buildPayload.js",
   "content/capture.js"
 ];
@@ -128,19 +126,11 @@ function formatCreatedLine(json, payload) {
   return "已建草稿：" + title + "×圖 " + imgs + "×款式 " + variants;
 }
 
-function interactSuffix(payload) {
-  var i = payload && payload.capture_meta && payload.capture_meta.interact;
-  if (!i || typeof i.targets !== "number" || typeof i.ok !== "number") return "";
-  if (i.abort_reason === "dom_mismatch") {
-    return "（逐款讀價沒做：頁面文字對不上，請關閉瀏覽器翻譯後重抓）";
-  }
-  var readable = typeof i.readable === "number" ? i.readable : i.targets;
-  var soldOut = typeof i.sold_out === "number" ? i.sold_out : 0;
-  var soldText = soldOut > 0 ? "，" + soldOut + " 款來源售完" : "";
-  if (readable === 0) return soldOut > 0 ? "（款式全部來源售完）" : "";
-  return i.ok === readable
-    ? "（逐款讀價 " + i.ok + "/" + readable + soldText + "）"
-    : "（逐款讀價 " + i.ok + "/" + readable + soldText + "，" + (readable - i.ok) + " 款請確認）";
+function missingPriceSuffix(payload) {
+  var hasMissingPrice = (payload.variants_flat || []).some(function (row) {
+    return row.cny_price == null;
+  });
+  return hasMissingPrice ? "（款式價格未完整取得，請手動確認）" : "";
 }
 
 async function setBadge(kind, text) {
@@ -292,6 +282,14 @@ async function captureActiveTab() {
   }
 
   var payload = injected && injected[0] && injected[0].result;
+  if (payload && payload.__nestory_cancelled) {
+    var cancelledLine = payload.__nestory_cancelled === "expired"
+      ? "選擇逾時，請再按一次 Nestory 圖示"
+      : "已取消擷取";
+    await setLastResult({ ok: false, line: cancelledLine, at: new Date().toISOString() });
+    await showPageToast(tab.id, "warn", cancelledLine);
+    return;
+  }
   if (!payload || payload.__nestory_error) {
     var payloadError = (payload && payload.message) || "頁面解析失敗";
     await setLastResult({
@@ -356,7 +354,7 @@ async function captureActiveTab() {
   }
 
   if (json.ok && json.status === "created") {
-    var createdLine = formatCreatedLine(json, payload) + interactSuffix(payload);
+    var createdLine = formatCreatedLine(json, payload) + missingPriceSuffix(payload);
     await setLastResult({
       ok: true,
       status: "created",
@@ -366,7 +364,7 @@ async function captureActiveTab() {
       at: new Date().toISOString()
     });
     await setBadge("ok", "✓");
-    await showPageToast(tab.id, "ok", "✓ 已擷取：" + capturedTitle + interactSuffix(payload));
+    await showPageToast(tab.id, "ok", "✓ 已擷取：" + capturedTitle + missingPriceSuffix(payload));
     return;
   }
 
@@ -374,7 +372,7 @@ async function captureActiveTab() {
     await setLastResult({
       ok: true,
       status: "updated",
-      line: (json.message || "已補上空白規格／款式") + interactSuffix(payload),
+      line: (json.message || "已補上空白規格／款式") + missingPriceSuffix(payload),
       draft_id: json.draft_id,
       open_path: json.open_path,
       at: new Date().toISOString()
@@ -383,7 +381,7 @@ async function captureActiveTab() {
     await showPageToast(
       tab.id,
       "warn",
-      "⚠ 這個網址之前已抓過，已補上缺少資料：" + capturedTitle + interactSuffix(payload)
+      "⚠ 這個網址之前已抓過，已補上缺少資料：" + capturedTitle + missingPriceSuffix(payload)
     );
     return;
   }
@@ -392,7 +390,7 @@ async function captureActiveTab() {
     await setLastResult({
       ok: true,
       status: "refreshed",
-      line: (json.message || "已更新這個網址的草稿") + interactSuffix(payload),
+      line: (json.message || "已更新這個網址的草稿") + missingPriceSuffix(payload),
       draft_id: json.draft_id,
       open_path: json.open_path,
       at: new Date().toISOString()
@@ -401,7 +399,7 @@ async function captureActiveTab() {
     await showPageToast(
       tab.id,
       "ok",
-      "✓ 這個網址之前已抓過，" + (json.message || "已更新") + "：" + capturedTitle + interactSuffix(payload)
+      "✓ 這個網址之前已抓過，" + (json.message || "已更新") + "：" + capturedTitle + missingPriceSuffix(payload)
     );
     return;
   }
@@ -410,13 +408,13 @@ async function captureActiveTab() {
     await setLastResult({
       ok: true,
       status: "exists",
-      line: "已存在：" + (json.message || "此網址已有草稿，未重複建立"),
+      line: "已存在：" + (json.message || "此網址已有草稿，未重複建立") + missingPriceSuffix(payload),
       draft_id: json.draft_id,
       open_path: json.open_path,
       at: new Date().toISOString()
     });
     await setBadge("warn", "1");
-    await showPageToast(tab.id, "warn", "⚠ 這個網址之前已抓過：" + capturedTitle);
+    await showPageToast(tab.id, "warn", "⚠ 這個網址之前已抓過：" + capturedTitle + missingPriceSuffix(payload));
     return;
   }
 
@@ -445,7 +443,7 @@ chrome.action.onClicked.addListener(function () {
 chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
   if (!msg || !msg.type) return;
 
-  if (msg.type === "NESTORY_CAPTURE_PROGRESS") {
+  if (msg.type === "NESTORY_CAPTURE_STARTED") {
     sendResponse({ ok: true });
     return;
   }
@@ -475,16 +473,12 @@ chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
 
 // Context menu alternative? skip per spec.
 
-// On install: set popup so boss can configure first
-chrome.runtime.onInstalled.addListener(function () {
-  chrome.action.setPopup({ popup: "popup/popup.html" });
-});
+// Preserve the configured entry point when Chrome reloads an updated extension.
+function syncActionPopup() {
+  chrome.storage.local.get(["apiBaseUrl", "captureToken"], function (data) {
+    chrome.action.setPopup({ popup: data.apiBaseUrl && data.captureToken ? "" : "popup/popup.html" });
+  });
+}
 
-// If already configured on startup, clear popup for one-click capture
-chrome.storage.local.get(["apiBaseUrl", "captureToken"], function (data) {
-  if (data.apiBaseUrl && data.captureToken) {
-    chrome.action.setPopup({ popup: "" });
-  } else {
-    chrome.action.setPopup({ popup: "popup/popup.html" });
-  }
-});
+chrome.runtime.onInstalled.addListener(syncActionPopup);
+syncActionPopup();

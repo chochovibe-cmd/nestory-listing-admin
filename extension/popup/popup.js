@@ -180,20 +180,20 @@ $("saveBtn").addEventListener("click", async function () {
   var savedTarget = apiTargetInfo(apiBaseUrl);
   renderTarget();
   setMsg(
-    "已儲存（送到：" + savedTarget.label + "）。現在開商品頁，再按工具列圖示即可擷取。",
+    "已儲存（送到：" + savedTarget.label + "）。現在開商品頁，再按工具列圖示選擇擷取方式。",
     true
   );
 });
 
 $("openSettingsMode").addEventListener("click", async function () {
   await chrome.action.setPopup({ popup: "popup/popup.html" });
-  setMsg("已固定為設定頁。改完後可按下面「改回直接擷取」。", true);
+  setMsg("已固定為設定頁。改完後可按下面「改回選擇擷取方式」。", true);
 });
 
 $("backToCapture").addEventListener("click", async function () {
   await chrome.action.setPopup({ popup: "" });
   setMsg(
-    "已改回：按工具列圖示＝直接擷取。要再開設定，到擴充管理頁「詳細資料」→「擴充功能選項」。",
+    "已改回：按工具列圖示＝選擇擷取方式。要再開設定，到擴充管理頁「詳細資料」→「擴充功能選項」。",
     true
   );
 });

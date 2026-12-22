@@ -212,7 +212,7 @@ check("selectors: single catalog has taobao/tmall/shopee/generic", () => {
     Cap.SELECTORS.tmall.detailImages.includes(".desc-root img"),
     "tmall detail rules must include desc-root"
   );
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261025-scroll");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261222-user-record");
 });
 
 check("parsePrice: honest nulls", () => {
@@ -684,12 +684,11 @@ check("CAPTURE-TRUTH-A: price parsing adds no network request", () => {
   assert.doesNotMatch(adapter, /\bfetch\s*\(|XMLHttpRequest|sendBeacon/);
 });
 
-check("CAPTURE-IMAGE: sparse detail retry is bounded and build-stamped", () => {
+check("CAPTURE-IMAGE: sparse details warn once without polling, build-stamped", () => {
   const content = read("extension/content/capture.js");
   const payload = read("extension/lib/buildPayload.js");
-  assert.match(content, /detailCount\(payload\) < 5/);
-  assert.match(content, /started \+ 2400/);
-  assert.match(content, /detail_wait_ms/);
+  assert.match(content, /\(payload\.detail_image_urls \|\| \[\]\)\.length < 5/);
+  assert.doesNotMatch(content, /started \+ 2400|detail_wait_ms/);
   assert.match(payload, /extension_build/);
 });
 

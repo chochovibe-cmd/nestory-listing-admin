@@ -19,7 +19,7 @@ const { parseHTML } = require("linkedom");
 const scripts = [
   "extension/lib/selectors.js", "extension/lib/domUtil.js",
   "extension/lib/parsePrice.js", "extension/lib/flattenSku.js",
-  "extension/lib/adapters/taobao.js", "extension/lib/interactSku.js",
+  "extension/lib/adapters/taobao.js", "scripts/legacy-extension/interactSku.js",
   "extension/lib/buildPayload.js"
 ];
 globalThis.NestoryCap = {};
@@ -412,6 +412,14 @@ await check("CF13 promo label 平台加补后／平台加補後 is recognised", 
 
 async function captureWith(fakeResult, initial) {
   const { document } = parseHTML("<html><body></body></html>");
+  // Pick "direct capture" (the first button) in the chooser.
+  const create = document.createElement.bind(document);
+  const handlers = [];
+  document.createElement = (tag) => {
+    const el = create(tag);
+    if (tag === "button") el.addEventListener = (_type, handler) => handlers.push(handler);
+    return el;
+  };
   const ctx = {
     document, location: { href: "https://item.taobao.com/item.htm?id=test", hostname: "item.taobao.com" },
     chrome: { runtime: { onMessage: { addListener() {} },
@@ -421,51 +429,38 @@ async function captureWith(fakeResult, initial) {
       buildCapturePayload() { return initial; },
       shouldInteractSkuPrices: Cap.shouldInteractSkuPrices,
       async interactSkuPrices(_doc, body) {
+        if (fakeResult.onCall) fakeResult.onCall();
         Object.assign(body, fakeResult.payload || {});
         return fakeResult.result;
       }
     }
   };
   ctx.globalThis = ctx;
-  return await vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  const result = vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  await Promise.resolve();
+  handlers[0]({ isTrusted: true });
+  return await result;
 }
-await check("CF14 capture.js warnings: dom_mismatch, sold-out ignored, legacy summary kept", async () => {
-  const withImages = (f) => { f.payload.detail_image_urls = Array.from({ length: 5 }, (_, i) => String(i)); return f; };
-  const warningsOf = (out) => out.capture_meta.warnings_from_client;
-  // (a)
-  const a = withImages(makeFixture());
-  const outA = await captureWith({ result: { status: "aborted", abort_reason: "dom_mismatch", targets: 4, ok: 0,
-    sold_out: 1, readable: 3, rows: [{ status: "node_not_found" }, { status: "node_not_found" },
-      { status: "node_not_found" }, { status: "sold_out" }] } }, a.payload);
-  assert.ok(warningsOf(outA).some((w) => w.includes("逐款讀價中止：頁面上的款式文字和資料對不上")));
-  assert.ok(!warningsOf(outA).some((w) => w.includes("款沒讀到價格")));
-  // (b)
-  const b = withImages(makeFixture());
-  const filled = b.payload.variants_flat.map((v, i) => ({ ...v, cny_price: 10 + i }));
-  filled[5] = { ...b.payload.variants_flat[5], cny_price: null, source_stock_status: "sold_out" };
-  const outB = await captureWith({ payload: { variants_flat: filled },
-    result: { version: 2, status: "complete", targets: 6, ok: 5, sold_out: 1, readable: 5,
-      rows: [{ status: "ok" }, { status: "ok" }, { status: "ok" }, { status: "ok" }, { status: "ok" },
-        { status: "sold_out" }], reasons: [] } }, b.payload);
-  assert.ok(!warningsOf(outB).some((w) => w.includes("個別未優惠價未完整取得")));
-  assert.ok(!warningsOf(outB).some((w) => w.includes("沒讀到價格")));
-  // (c)
-  const c = withImages(makeFixture());
-  const outC = await captureWith({ result: { version: 1, status: "partial", targets: 6, ok: 3,
-    rows: [{ status: "sold_out" }, { status: "timeout" }, { status: "over_limit" },
-      { status: "ok" }, { status: "ok" }, { status: "ok" }], reasons: ["incomplete"] } }, c.payload);
-  assert.ok(warningsOf(outC).some((w) => w.includes("3 款沒讀到價格（來源缺貨 1、頁面沒反應 1、超過上限 1）")));
+await check("CF14 capture.js never clicks variants: direct capture keeps the missing-price warning", async () => {
+  const a = makeFixture();
+  a.payload.detail_image_urls = Array.from({ length: 5 }, (_, i) => String(i));
+  const before = [...a.payload.capture_meta.warnings_from_client];
+  let calls = 0;
+  const out = await captureWith({ onCall: () => { calls++; }, result: { status: "complete" } }, a.payload);
+  assert.equal(calls, 0);
+  assert.deepEqual(Array.from(out.capture_meta.warnings_from_client), before);
+  assert.equal(out.capture_meta.interact, undefined);
 });
 await check("CF15 background.js / selectors.js / manifest.json", () => {
   const bg = read("extension/background.js");
   assert.ok(bg.includes('status === "refreshed"'));
   assert.ok(bg.includes("json.message"));
-  assert.ok(bg.includes("款式全部來源售完"));
-  assert.ok(bg.includes("頁面文字對不上"));
-  assert.ok(read("extension/lib/selectors.js").includes('CAPTURE_BUILD = "capture-20261025-scroll"'));
+  assert.ok(!bg.includes("lib/interactSku.js"));
+  assert.ok(bg.includes("款式價格未完整取得"));
+  assert.ok(read("extension/lib/selectors.js").includes('CAPTURE_BUILD = "capture-20261222-user-record"'));
   const manifestText = read("extension/manifest.json");
   const manifest = JSON.parse(manifestText);
-  assert.equal(manifest.version, "0.2.3");
+  assert.equal(manifest.version, "0.2.6");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage"]);
   assert.equal(manifest.content_scripts, undefined);
   // No `world` setting anywhere (e.g. "world": "MAIN"). The host pattern *://world.taobao.com/* is

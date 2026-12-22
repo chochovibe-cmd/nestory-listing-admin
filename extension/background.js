@@ -12,6 +12,7 @@ var CAPTURE_FILES = [
   "lib/adapters/generic.js",
   "lib/adapters/shopee.js",
   "lib/adapters/taobao.js",
+  "lib/recordPrices.js",
   "lib/buildPayload.js",
   "content/capture.js"
 ];
@@ -177,6 +178,155 @@ async function openPopupHint() {
   }
 }
 
+var RECORD_NOT_WRITTEN_NOTE = "（這次記的價格沒有寫入：這件的成本已填過、已確認，或已上架）";
+
+/**
+ * POST a parsed page to Nestory and report the outcome. Shared by the one-click capture and by
+ * CAPTURE-RECORD (`recorded`), which also needs the reply to keep or close its panel.
+ */
+async function submitPayload(tabId, payload, settings, recorded) {
+  var result;
+  var capturedTitle = truncate(payload.title || "（無標題）", 36);
+  await showPageToast(tabId, "loading", "⏳ 擷取中：" + capturedTitle);
+
+  var endpoint = settings.apiBaseUrl + "/api/import/product-page";
+  var res;
+  var json;
+  var requestHeaders = {
+    "Content-Type": "application/json",
+    Authorization: "Bearer " + settings.captureToken
+  };
+  if (settings.vercelProtectionBypass) {
+    requestHeaders["x-vercel-protection-bypass"] = settings.vercelProtectionBypass;
+  }
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: requestHeaders,
+      body: JSON.stringify(payload)
+    });
+    json = await res.json().catch(function () {
+      return null;
+    });
+  } catch (err) {
+    result = {
+      ok: false,
+      line:
+        "失敗：連不上 API（" +
+        ((err && err.message) || "網路錯誤") +
+        "）。請檢查 API 網址與是否已按允許授權。",
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("err", "!");
+    await showPageToast(
+      tabId,
+      "err",
+      "✗ 擷取失敗：" + ((err && err.message) || "網路錯誤")
+    );
+    return { ok: result.ok, line: result.line };
+  }
+
+  if (!json) {
+    result = {
+      ok: false,
+      line: "失敗：伺服器回應不是 JSON（HTTP " + res.status + "）",
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("err", "!");
+    await showPageToast(tabId, "err", "✗ 擷取失敗：伺服器回應異常");
+    return { ok: result.ok, line: result.line };
+  }
+
+  var note = recorded && json.ok &&
+    (json.status === "exists" || (json.refreshed && json.refreshed.prices === 0))
+    ? RECORD_NOT_WRITTEN_NOTE : "";
+
+  if (json.ok && json.status === "created") {
+    var createdLine = formatCreatedLine(json, payload) + missingPriceSuffix(payload);
+    result = {
+      ok: true,
+      status: "created",
+      line: createdLine,
+      draft_id: json.draft_id,
+      open_path: json.open_path,
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("ok", "✓");
+    await showPageToast(tabId, "ok", "✓ 已擷取：" + capturedTitle + missingPriceSuffix(payload));
+    return { ok: result.ok, line: result.line };
+  }
+
+  if (json.ok && json.status === "updated") {
+    result = {
+      ok: true,
+      status: "updated",
+      line: (json.message || "已補上空白規格／款式") + missingPriceSuffix(payload),
+      draft_id: json.draft_id,
+      open_path: json.open_path,
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("ok", "✓");
+    await showPageToast(
+      tabId,
+      "warn",
+      "⚠ 這個網址之前已抓過，已補上缺少資料：" + capturedTitle + missingPriceSuffix(payload)
+    );
+    return { ok: result.ok, line: result.line };
+  }
+
+  if (json.ok && json.status === "refreshed") {
+    result = {
+      ok: true,
+      status: "refreshed",
+      line: (json.message || "已更新這個網址的草稿") + missingPriceSuffix(payload) + note,
+      draft_id: json.draft_id,
+      open_path: json.open_path,
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("ok", "✓");
+    await showPageToast(
+      tabId,
+      "ok",
+      "✓ 這個網址之前已抓過，" + (json.message || "已更新") + "：" + capturedTitle + missingPriceSuffix(payload) + note
+    );
+    return { ok: result.ok, line: result.line };
+  }
+
+  if (json.ok && json.status === "exists") {
+    result = {
+      ok: true,
+      status: "exists",
+      line: "已存在：" + (json.message || "此網址已有草稿，未重複建立") + missingPriceSuffix(payload) + note,
+      draft_id: json.draft_id,
+      open_path: json.open_path,
+      at: new Date().toISOString()
+    };
+    await setLastResult(result);
+    await setBadge("warn", "1");
+    await showPageToast(tabId, "warn", "⚠ 這個網址之前已抓過：" + capturedTitle + missingPriceSuffix(payload) + note);
+    return { ok: result.ok, line: result.line };
+  }
+
+  result = {
+    ok: false,
+    line: "失敗：" + (json.message || json.error || "未知錯誤"),
+    at: new Date().toISOString()
+  };
+  await setLastResult(result);
+  await setBadge("err", "!");
+  await showPageToast(
+    tabId,
+    "err",
+    "✗ 擷取失敗：" + (json.message || json.error || "未知錯誤")
+  );
+  return { ok: result.ok, line: result.line };
+}
+
 async function captureActiveTab() {
   var settings = await getSettings();
   if (!settings.apiBaseUrl || !settings.captureToken) {
@@ -282,6 +432,8 @@ async function captureActiveTab() {
   }
 
   var payload = injected && injected[0] && injected[0].result;
+  // CAPTURE-RECORD: the page is recording; it sends the result later by message.
+  if (payload && payload.__nestory_recording) return;
   if (payload && payload.__nestory_cancelled) {
     var cancelledLine = payload.__nestory_cancelled === "expired"
       ? "選擇逾時，請再按一次 Nestory 圖示"
@@ -302,135 +454,27 @@ async function captureActiveTab() {
     return;
   }
 
-  var capturedTitle = truncate(payload.title || "（無標題）", 36);
-  await showPageToast(tab.id, "loading", "⏳ 擷取中：" + capturedTitle);
-
-  var endpoint = settings.apiBaseUrl + "/api/import/product-page";
-  var res;
-  var json;
-  var requestHeaders = {
-    "Content-Type": "application/json",
-    Authorization: "Bearer " + settings.captureToken
-  };
-  if (settings.vercelProtectionBypass) {
-    requestHeaders["x-vercel-protection-bypass"] = settings.vercelProtectionBypass;
-  }
-  try {
-    res = await fetch(endpoint, {
-      method: "POST",
-      headers: requestHeaders,
-      body: JSON.stringify(payload)
-    });
-    json = await res.json().catch(function () {
-      return null;
-    });
-  } catch (err) {
-    await setLastResult({
-      ok: false,
-      line:
-        "失敗：連不上 API（" +
-        ((err && err.message) || "網路錯誤") +
-        "）。請檢查 API 網址與是否已按允許授權。",
-      at: new Date().toISOString()
-    });
-    await setBadge("err", "!");
-    await showPageToast(
-      tab.id,
-      "err",
-      "✗ 擷取失敗：" + ((err && err.message) || "網路錯誤")
-    );
-    return;
-  }
-
-  if (!json) {
-    await setLastResult({
-      ok: false,
-      line: "失敗：伺服器回應不是 JSON（HTTP " + res.status + "）",
-      at: new Date().toISOString()
-    });
-    await setBadge("err", "!");
-    await showPageToast(tab.id, "err", "✗ 擷取失敗：伺服器回應異常");
-    return;
-  }
-
-  if (json.ok && json.status === "created") {
-    var createdLine = formatCreatedLine(json, payload) + missingPriceSuffix(payload);
-    await setLastResult({
-      ok: true,
-      status: "created",
-      line: createdLine,
-      draft_id: json.draft_id,
-      open_path: json.open_path,
-      at: new Date().toISOString()
-    });
-    await setBadge("ok", "✓");
-    await showPageToast(tab.id, "ok", "✓ 已擷取：" + capturedTitle + missingPriceSuffix(payload));
-    return;
-  }
-
-  if (json.ok && json.status === "updated") {
-    await setLastResult({
-      ok: true,
-      status: "updated",
-      line: (json.message || "已補上空白規格／款式") + missingPriceSuffix(payload),
-      draft_id: json.draft_id,
-      open_path: json.open_path,
-      at: new Date().toISOString()
-    });
-    await setBadge("ok", "✓");
-    await showPageToast(
-      tab.id,
-      "warn",
-      "⚠ 這個網址之前已抓過，已補上缺少資料：" + capturedTitle + missingPriceSuffix(payload)
-    );
-    return;
-  }
-
-  if (json.ok && json.status === "refreshed") {
-    await setLastResult({
-      ok: true,
-      status: "refreshed",
-      line: (json.message || "已更新這個網址的草稿") + missingPriceSuffix(payload),
-      draft_id: json.draft_id,
-      open_path: json.open_path,
-      at: new Date().toISOString()
-    });
-    await setBadge("ok", "✓");
-    await showPageToast(
-      tab.id,
-      "ok",
-      "✓ 這個網址之前已抓過，" + (json.message || "已更新") + "：" + capturedTitle + missingPriceSuffix(payload)
-    );
-    return;
-  }
-
-  if (json.ok && json.status === "exists") {
-    await setLastResult({
-      ok: true,
-      status: "exists",
-      line: "已存在：" + (json.message || "此網址已有草稿，未重複建立") + missingPriceSuffix(payload),
-      draft_id: json.draft_id,
-      open_path: json.open_path,
-      at: new Date().toISOString()
-    });
-    await setBadge("warn", "1");
-    await showPageToast(tab.id, "warn", "⚠ 這個網址之前已抓過：" + capturedTitle + missingPriceSuffix(payload));
-    return;
-  }
-
-  await setLastResult({
-    ok: false,
-    line: "失敗：" + (json.message || json.error || "未知錯誤"),
-    at: new Date().toISOString()
-  });
-  await setBadge("err", "!");
-  await showPageToast(
-    tab.id,
-    "err",
-    "✗ 擷取失敗：" + (json.message || json.error || "未知錯誤")
-  );
+  await submitPayload(tab.id, payload, settings);
   } finally {
     delete captureInFlightByTab[tab.id];
+  }
+}
+
+/** CAPTURE-RECORD: the record panel finished; always answer so it never hangs on "sending". */
+async function submitRecorded(tabId, payload) {
+  var settings = await getSettings();
+  if (!settings.apiBaseUrl || !settings.captureToken) {
+    return { ok: false, line: "失敗：請先點擴充圖示旁的設定，填 API 網址與擷取 Token" };
+  }
+  var perm = await hasHostPermission(originPatternFromBase(settings.apiBaseUrl));
+  if (!perm.ok) return { ok: false, line: "失敗：" + perm.message };
+  if (!payload || typeof payload !== "object") return { ok: false, line: "失敗：沒有可送出的資料" };
+  if (captureInFlightByTab[tabId]) return { ok: false, line: "擷取中，請稍候" };
+  captureInFlightByTab[tabId] = true;
+  try {
+    return await submitPayload(tabId, payload, settings, true);
+  } finally {
+    delete captureInFlightByTab[tabId];
   }
 }
 
@@ -440,12 +484,23 @@ chrome.action.onClicked.addListener(function () {
 });
 
 // Optional messages (settings + host grant are done in popup click handler)
-chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
   if (!msg || !msg.type) return;
 
   if (msg.type === "NESTORY_CAPTURE_STARTED") {
     sendResponse({ ok: true });
     return;
+  }
+
+  if (msg.type === "NESTORY_SUBMIT_RECORDED") {
+    if (!sender || sender.id !== chrome.runtime.id || !sender.tab || !sender.tab.id) {
+      sendResponse({ ok: false, line: "失敗：來源不符，沒有送出" });
+      return;
+    }
+    submitRecorded(sender.tab.id, msg.payload).then(sendResponse, function (err) {
+      sendResponse({ ok: false, line: "失敗：" + ((err && err.message) || String(err)) });
+    });
+    return true;
   }
 
   if (msg.type === "GET_STATE") {

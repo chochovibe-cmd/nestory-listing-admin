@@ -19,7 +19,7 @@ const { parseHTML } = require("linkedom");
 const LIBS = [
   "extension/lib/selectors.js", "extension/lib/domUtil.js", "extension/lib/parsePrice.js",
   "extension/lib/flattenSku.js", "extension/lib/adapters/generic.js", "extension/lib/adapters/shopee.js",
-  "extension/lib/adapters/taobao.js", "extension/lib/interactSku.js", "extension/lib/autoScroll.js",
+  "extension/lib/adapters/taobao.js", "scripts/legacy-extension/interactSku.js", "scripts/legacy-extension/autoScroll.js",
   "extension/lib/buildPayload.js"
 ];
 globalThis.NestoryCap = {};
@@ -77,7 +77,7 @@ console.log("\n[S] lib/autoScroll.js");
 await check("S1 有 NestoryCap.autoScrollForLazyContent 與預設值", () => {
   assert.equal(typeof Cap.autoScrollForLazyContent, "function");
   assert.deepEqual(Cap.AUTO_SCROLL_DEFAULTS, { stepWaitMs: 250, settleMs: 400, maxMs: 6000, maxSteps: 40 });
-  const mod = require(path.join(root, "extension/lib/autoScroll.js"));
+  const mod = require(path.join(root, "scripts/legacy-extension/autoScroll.js"));
   assert.equal(typeof mod.autoScrollForLazyContent, "function");
 });
 
@@ -151,45 +151,65 @@ await check("S9 maxSteps 上限 40", async () => {
 
 console.log("\n[W] 接線");
 
-await check("W1 background.js 載入順序：interactSku → autoScroll → buildPayload", () => {
+await check("W1 background.js 不再載入自動點選／自動捲動；記價程式在 taobao 與 buildPayload 之間", () => {
   const bg = read("extension/background.js");
-  const a = bg.indexOf('"lib/interactSku.js"');
-  const b = bg.indexOf('"lib/autoScroll.js"');
+  assert.ok(!bg.includes("lib/interactSku.js"));
+  assert.ok(!bg.includes("lib/autoScroll.js"));
+  const a = bg.indexOf('"lib/adapters/taobao.js"');
+  const b = bg.indexOf('"lib/recordPrices.js"');
   const c = bg.indexOf('"lib/buildPayload.js"');
   assert.ok(a > 0 && b > a && c > b, "順序不對");
 });
 
-await check("W2 capture.js：淘寶／天貓先捲動再擷取、有防呆、記在 capture_meta.auto_scroll", () => {
+await check("W2 capture.js：不自動捲動，只有使用者選「捲動載入」才捲", () => {
   const cap = read("extension/content/capture.js");
-  assert.ok(cap.includes('typeof NestoryCap.autoScrollForLazyContent === "function"'));
-  assert.ok(cap.includes("⏳ 捲動頁面載入詳情圖…"));
-  assert.ok(cap.includes("capture_meta.auto_scroll"));
-  assert.ok(cap.indexOf("autoScrollForLazyContent(") < cap.indexOf("var payload = buildNow();"), "要在第一次 buildNow 之前捲");
-  assert.ok(cap.includes("detail_image_urls: 已自動捲到底仍偏少，可能這頁本來就沒有詳情圖，或請手動捲到底再抓一次"));
+  assert.ok(!cap.includes("autoScrollForLazyContent"));
+  assert.ok(!cap.includes("capture_meta.auto_scroll"));
+  assert.ok(cap.includes('if (mode === "scroll") await loadDetailImages();'));
   assert.ok(!cap.includes("等待 lazy-load 後仍偏少"), "舊警告文字要換掉");
 });
 
-await check("W3 版本 0.2.3、CAPTURE_BUILD、權限不變、沒有 content_scripts", () => {
+await check("W3 版本 0.2.6、CAPTURE_BUILD、權限不變、沒有 content_scripts", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.3");
+  assert.equal(manifest.version, "0.2.6");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage"]);
   assert.equal(manifest.content_scripts, undefined);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261025-scroll");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261222-user-record");
 });
 
 console.log("\n[E] 整段擷取（真的 capture.js，詳情圖要捲到才長出來）");
 
-await check("E1 天貓頁：捲到 1500 以下詳情圖才出現 → 抓到 6 張、auto_scroll 有紀錄、最後捲回 0", async () => {
+/** Run capture.js and press the chooser button with this label. */
+async function capture(ctx, label) {
+  const create = ctx.document.createElement.bind(ctx.document);
+  const buttons = [];
+  ctx.document.createElement = (tag) => {
+    const el = create(tag);
+    if (tag === "button") el.addEventListener = (_type, handler) => buttons.push({ el, handler });
+    return el;
+  };
+  // Page waits run at once; the chooser's 25s timeout never fires.
+  ctx.setTimeout = (fn, ms) => (ms === 25000 ? 0 : setTimeout(fn, 0));
+  ctx.clearTimeout = () => {};
+  const result = vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  await Promise.resolve();
+  buttons.find((b) => b.el.textContent === label).handler({ isTrusted: true });
+  return await result;
+}
+
+await check("E1 天貓頁：選「捲動載入詳情圖」→ 抓到 6 張、最後捲回 0", async () => {
   const { document } = parseHTML(`<html><body><div class="ItemTitle--x"><span class="mainTitle--y">测试商品</span></div>
 <div class="description--z"><div class="desc-root"><div class="descV8-container" id="lazy"></div></div></div></body></html>`);
   let height = 3200;
   Object.defineProperty(document.documentElement, "scrollHeight", { get: () => height, configurable: true });
   const calls = [];
   let rendered = false;
+  Object.defineProperty(document, "scrollingElement", { value: document.documentElement, configurable: true });
   const win = {
     innerHeight: 800,
     scrollY: 0,
-    scrollTo(_x, y) {
+    scrollTo(arg) {
+      const y = arg.top;
       calls.push(y);
       win.scrollY = y;
       if (y >= 1500 && !rendered) {
@@ -205,15 +225,11 @@ await check("E1 天貓頁：捲到 1500 以下詳情圖才出現 → 抓到 6 �
       }
     }
   };
-  const NestoryCapCopy = Object.assign({}, Cap, {
-    autoScrollForLazyContent: (w, d, o) => Cap.autoScrollForLazyContent(w, d, { ...(o || {}), stepWaitMs: 1, settleMs: 1 })
-  });
   const ctx = {
     document,
     location: { href: "https://detail.tmall.com/item.htm?id=900000000001", hostname: "detail.tmall.com" },
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage(_m, cb) { if (cb) cb(); }, lastError: null } },
-    setTimeout, clearTimeout,
-    NestoryCap: NestoryCapCopy,
+    NestoryCap: Cap,
     scrollTo: win.scrollTo,
     get innerHeight() { return win.innerHeight; },
     get scrollY() { return win.scrollY; },
@@ -221,28 +237,28 @@ await check("E1 天貓頁：捲到 1500 以下詳情圖才出現 → 抓到 6 �
   };
   ctx.globalThis = ctx;
   ctx.window = ctx;
-  const payload = await vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  const payload = await capture(ctx, "捲動載入詳情圖後擷取");
   assert.ok(!payload.__nestory_error, JSON.stringify(payload));
   assert.equal(payload.detail_image_urls.length, 6);
-  assert.equal(payload.capture_meta.auto_scroll.reached_bottom, true);
+  assert.ok(calls.some((y) => y >= 1500));
   assert.equal(calls[calls.length - 1], 0);
 });
 
-await check("E2 不是淘寶／天貓（蝦皮）→ 不捲動", async () => {
+await check("E2 直接擷取 → 完全不捲動", async () => {
   const { document } = parseHTML("<html><body><h1>x</h1></body></html>");
   let scrolled = 0;
   const ctx = {
     document,
     location: { href: "https://shopee.tw/x-i.1.2", hostname: "shopee.tw" },
     chrome: { runtime: { onMessage: { addListener() {} }, sendMessage(_m, cb) { if (cb) cb(); }, lastError: null } },
-    setTimeout, clearTimeout,
     NestoryCap: Cap,
     scrollTo() { scrolled++; },
     innerHeight: 800, scrollY: 0
   };
   ctx.globalThis = ctx;
   ctx.window = ctx;
-  const payload = await vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  const payload = await capture(ctx, "直接擷取（不捲動）");
+  assert.ok(!payload.__nestory_cancelled && !payload.__nestory_error);
   assert.equal(scrolled, 0);
   assert.ok(!payload.capture_meta || payload.capture_meta.auto_scroll === undefined);
 });

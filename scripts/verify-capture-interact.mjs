@@ -18,7 +18,7 @@ const { parseHTML } = require("linkedom");
 const scripts = [
   "extension/lib/selectors.js", "extension/lib/domUtil.js",
   "extension/lib/parsePrice.js", "extension/lib/flattenSku.js",
-  "extension/lib/adapters/taobao.js", "extension/lib/interactSku.js",
+  "extension/lib/adapters/taobao.js", "scripts/legacy-extension/interactSku.js",
   "extension/lib/buildPayload.js"
 ];
 globalThis.NestoryCap = {};
@@ -249,6 +249,14 @@ await check("CI12 mixed structured/unknown prices are preserved", async () => {
 });
 async function captureWith(fakeResult, initial) {
   const { document } = parseHTML("<html><body></body></html>");
+  // Pick "direct capture" (the first button) in the chooser.
+  const create = document.createElement.bind(document);
+  const handlers = [];
+  document.createElement = (tag) => {
+    const el = create(tag);
+    if (tag === "button") el.addEventListener = (_type, handler) => handlers.push(handler);
+    return el;
+  };
   const ctx = {
     document, location: { href: "https://item.taobao.com/item.htm?id=test",
       hostname: "item.taobao.com" },
@@ -259,34 +267,27 @@ async function captureWith(fakeResult, initial) {
       buildCapturePayload() { return initial; },
       shouldInteractSkuPrices: Cap.shouldInteractSkuPrices,
       async interactSkuPrices(_doc, body) {
+        if (fakeResult.onCall) fakeResult.onCall();
         Object.assign(body, fakeResult.payload || {});
         return fakeResult.result;
       }
     }
   };
   ctx.globalThis = ctx;
-  return await vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  const result = vm.runInNewContext(read("extension/content/capture.js"), ctx);
+  await Promise.resolve();
+  handlers[0]({ isTrusted: true });
+  return await result;
 }
-await check("CI13 capture.js removes solved missing-price warning / summarizes partial statuses", async () => {
+await check("CI13 capture.js never clicks variants: direct capture keeps the missing-price warning", async () => {
   const a = makeFixture();
   a.payload.detail_image_urls = Array.from({ length: 5 }, (_, i) => String(i));
-  const filled = a.payload.variants_flat.map((v, i) => ({ ...v, cny_price: 10 + i }));
-  const complete = await captureWith({
-    payload: { variants_flat: filled },
-    result: { version: 1, status: "complete", targets: 6, ok: 6, rows: [], reasons: [] }
-  }, a.payload);
-  assert.ok(!complete.capture_meta.warnings_from_client.some((w) =>
-    w.includes("個別未優惠價未完整取得")));
-  const b = makeFixture();
-  b.payload.detail_image_urls = a.payload.detail_image_urls;
-  const partial = await captureWith({
-    result: { version: 1, status: "partial", targets: 6, ok: 3,
-      rows: [{ status: "sold_out" }, { status: "timeout" },
-        { status: "over_limit" }, { status: "ok" }, { status: "ok" }, { status: "ok" }],
-      reasons: ["incomplete"] }
-  }, b.payload);
-  assert.ok(partial.capture_meta.warnings_from_client.some((w) =>
-    w.includes("3 款沒讀到價格（來源缺貨 1、頁面沒反應 1、超過上限 1）")));
+  const before = [...a.payload.capture_meta.warnings_from_client];
+  let calls = 0;
+  const out = await captureWith({ onCall: () => { calls++; }, result: { status: "complete" } }, a.payload);
+  assert.equal(calls, 0);
+  assert.deepEqual(Array.from(out.capture_meta.warnings_from_client), before);
+  assert.equal(out.capture_meta.interact, undefined);
 });
 const OWNER = { userId: "u1", receivedAt: "2026-10-15T00:00:00Z" };
 function serverBody({ prices = [10, 20], status = "complete", confirm = false, range = "¥10-20" } = {}) {

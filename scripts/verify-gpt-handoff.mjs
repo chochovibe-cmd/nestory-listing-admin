@@ -263,6 +263,7 @@ check("GPT CDN：檔名依內容而非原網址；僅 READY 且檔名正確才�
   let downloads = 0, uploads = 0, lookups = 0, polls = 0;
   let existing = null;
   const deps = {
+    wait: async () => {},
     download: async () => { downloads++; return { ok: true, bytes: Buffer.from("fixture image bytes"), contentType: "image/jpeg", finalUrl: srcUrl }; },
     lookup: async (name) => { lookups++; assert.equal(name, filename); return existing; },
     upload: async (input) => {
@@ -289,6 +290,95 @@ check("GPT CDN：檔名依內容而非原網址；僅 READY 且檔名正確才�
   passed++;
   console.log("  ✓ GPT CDN：既有 CDN 跳過、內容去重、模擬成功／失敗／不明結果復原");
 }
+const fixtureDownload = async () => ({ ok: true, bytes: Buffer.from("fixture image bytes"), contentType: "image/jpeg", finalUrl: srcUrl });
+const readyNode = { id: "fixture", fileStatus: "READY", image: { url: readyUrl } };
+const duplicateFailure = { ok: false, code: "SHOPIFY_ERROR", error: "duplicate filename" };
+
+check("GPT CDN：同名拒絕後輪詢索引，僅上傳一次", async () => {
+  let lookups = 0, uploads = 0;
+  const waits = [];
+  assert.equal(await cdn.resolveGptCdnImage(srcUrl, {
+    download: fixtureDownload,
+    lookup: async () => ++lookups === 4 ? readyNode : null,
+    upload: async () => { uploads++; return duplicateFailure; },
+    wait: async (ms) => { waits.push(ms); }
+  }), readyUrl);
+  assert.deepEqual([lookups, uploads, waits], [4, 1, [1500, 1500]]);
+});
+
+check("GPT CDN：不同網址同內容的並行與後續批次共用快取", async () => {
+  let uploads = 0, lookups = 0;
+  const deps = {
+    cache: cdn.createGptCdnUrlCache(), download: fixtureDownload,
+    lookup: async () => { lookups++; return null; },
+    upload: async () => { uploads++; return { ok: true, fileGid: readyNode.id }; },
+    ready: async () => readyUrl, wait: async () => {}
+  };
+  assert.deepEqual(await Promise.all([
+    cdn.resolveGptCdnImage(srcUrl, deps), cdn.resolveGptCdnImage(srcUrl + "?other", deps)
+  ]), [readyUrl, readyUrl]);
+  assert.equal(uploads, 1);
+  assert.equal(await cdn.resolveGptCdnImage(srcUrl + "?later", deps), readyUrl);
+  assert.deepEqual([uploads, lookups], [1, 1]);
+});
+
+check("GPT CDN：失敗快取清除、CONFIG 不輪詢", async () => {
+  let uploads = 0, lookups = 0, waits = 0;
+  const deps = {
+    cache: cdn.createGptCdnUrlCache(), download: fixtureDownload,
+    lookup: async () => { lookups++; return null; },
+    upload: async () => ++uploads === 1 ? { ok: false, code: "CONFIG", error: "fixture config" } : { ok: true, fileGid: readyNode.id },
+    ready: async () => readyUrl, wait: async () => { waits++; }
+  };
+  await assert.rejects(cdn.resolveGptCdnImage(srcUrl, deps), /上傳失敗.*fixture config/);
+  assert.deepEqual([uploads, lookups, waits], [1, 1, 0]);
+  assert.equal(await cdn.resolveGptCdnImage(srcUrl, deps), readyUrl);
+  assert.deepEqual([uploads, lookups], [2, 2]);
+});
+
+check("GPT CDN：單次查詢例外繼續，多筆同名立即停止，輪詢上限", async () => {
+  let lookups = 0, waits = 0;
+  const deps = {
+    download: fixtureDownload, upload: async () => duplicateFailure,
+    wait: async (ms) => { assert.equal(ms, 1500); waits++; }
+  };
+  assert.equal(await cdn.resolveGptCdnImage(srcUrl, { ...deps, lookup: async () => {
+    if (++lookups === 2) throw new Error("temporary lookup failure");
+    return lookups === 3 ? readyNode : null;
+  } }), readyUrl);
+  assert.deepEqual([lookups, waits], [3, 1]);
+  lookups = waits = 0;
+  await assert.rejects(cdn.resolveGptCdnImage(srcUrl, { ...deps, lookup: async () => {
+    if (++lookups === 2) throw new Error("Shopify 有多筆同名檔案，請人工確認");
+    return null;
+  } }), /多筆同名/);
+  assert.deepEqual([lookups, waits], [2, 0]);
+  lookups = waits = 0;
+  await assert.rejects(cdn.resolveGptCdnImage(srcUrl, { ...deps, lookup: async () => { lookups++; return null; } }), /上傳失敗.*duplicate filename/);
+  assert.deepEqual([lookups, waits], [11, 9]);
+});
+
+check("GPT CDN：快取過期與 500 筆上限", async () => {
+  const expired = cdn.createGptCdnUrlCache(0);
+  await expired.getOrCreate("key", async () => "first");
+  assert.equal(await expired.getOrCreate("key", async () => "second"), "second");
+  const cache = cdn.createGptCdnUrlCache();
+  for (let i = 0; i < 501; i++) await cache.getOrCreate(String(i), async () => String(i));
+  assert.equal(await cache.getOrCreate("500", async () => "miss"), "500");
+  assert.equal(await cache.getOrCreate("0", async () => "evicted"), "evicted");
+});
+
+const { gptPrepareRetryDelay } = await import(pathToFileURL(path.join(root, "src/lib/csv/gptExportRetry.ts")).href);
+check("GPT CDN：prepare 連線失敗與 5xx 重試，4xx、503 與上限停止", () => {
+  for (const failure of [new TypeError("network"), 500, 502, 504, 599]) {
+    assert.equal(gptPrepareRetryDelay(failure, 0), 4000);
+    assert.equal(gptPrepareRetryDelay(failure, 1), 8000);
+    assert.equal(gptPrepareRetryDelay(failure, 2), null);
+  }
+  for (const failure of [400, 401, 409, 429, 499, 503, new Error("other")]) {
+    assert.equal(gptPrepareRetryDelay(failure, 0), null);
+  }
+});
 check("GPT CDN：批次準備與最終 CSV 分離，無圖片 DB 寫入或刪除", () => {
   const route = read("src/app/api/exports/gpt-raw/route.ts");
   const list = read("src/components/listing/GptRawList.tsx");

@@ -10,6 +10,7 @@ import { undoArchiveDrafts, UNDO_TOAST_MS } from "@/lib/drafts/quickUndo";
 import { GptCostPanel } from "@/components/listing/GptCostPanel";
 import { costInput, getCostChanges, type CostChange } from "@/lib/csv/gptCostFill";
 import { isVariantPriceConfirmed } from "@/lib/shopify/publishReadiness";
+import { gptPrepareRetryDelay } from "@/lib/csv/gptExportRetry";
 
 function timestamp(value?: string | null) {
   if (!value) return "";
@@ -130,15 +131,28 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
         if (item.changes.length && !await saveCosts(item.product, item.changes)) return;
       }
       const requestExport = async (body: Record<string, unknown>) => {
-        const res = await fetch("/api/exports/gpt-raw", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body)
-        });
-        if (!res.ok) {
+        for (let retries = 0; ; retries++) {
+          let res: Response;
+          try {
+            res = await fetch("/api/exports/gpt-raw", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body)
+            });
+          } catch (error) {
+            const delay = body.action === "prepare" ? gptPrepareRetryDelay(error, retries) : null;
+            if (delay === null) throw error;
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            continue;
+          }
+          if (res.ok) return res;
+          const delay = body.action === "prepare" ? gptPrepareRetryDelay(res.status, retries) : null;
+          if (delay !== null) {
+            await new Promise<void>((resolve) => setTimeout(resolve, delay));
+            continue;
+          }
           const payload = await res.json().catch(() => ({}));
           throw new Error(payload.error || "無法產生檔案，請稍後再試");
         }
-        return res;
       };
       const plan = await (await requestExport({ action: "plan", draftIds: ids })).json() as {
         images: Array<{ draftId: string; imageId: string }>; batchSize: number;

@@ -3,10 +3,11 @@ import { buildGptRawCsv, type GptRawProduct } from "@/lib/csv/gptRawExport";
 import { createServerSupabaseClient, createServiceSupabaseClient } from "@/lib/supabase/server";
 import { fetchAllRows } from "@/lib/supabase/fetchAllRows";
 import type { ProductImage, ProductVariantRow } from "@/types/domain";
-import { assertGptCdnWriteAllowed, createGptCdnProof, GPT_CDN_BATCH_SIZE, gptCdnCandidates, isGptCdnUrl, resolveGptCdnImage, verifyGptCdnProof, withGptCdnUrls } from "@/lib/csv/gptExportCdn";
+import { assertGptCdnWriteAllowed, createGptCdnProof, createGptCdnUrlCache, GPT_CDN_BATCH_SIZE, gptCdnCandidates, isGptCdnUrl, resolveGptCdnImage, verifyGptCdnProof, withGptCdnUrls } from "@/lib/csv/gptExportCdn";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
+const cache = createGptCdnUrlCache();
 
 export async function POST(request: NextRequest) {
   const supabase = await createServerSupabaseClient();
@@ -76,7 +77,7 @@ export async function POST(request: NextRequest) {
         const candidate = byImage.get(id)!;
         let job = jobs.get(candidate.sourceUrl);
         if (!job) {
-          job = resolveGptCdnImage(candidate.sourceUrl);
+          job = resolveGptCdnImage(candidate.sourceUrl, { cache });
           jobs.set(candidate.sourceUrl, job);
         }
         const url = await job;
@@ -86,7 +87,16 @@ export async function POST(request: NextRequest) {
       if (failed?.status === "rejected") throw failed.reason;
       const entries = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
       return Response.json({ proofs: Object.fromEntries(entries) });
-    } catch {
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : "Unknown error")
+        .replaceAll(secret, "[redacted]")
+        .replaceAll(user.id, "[redacted]")
+        .replace(/(Shopify token exchange failed \(\d+\)):[\s\S]*/g, "$1")
+        .replace(/(staged upload HTTP \d+):[\s\S]*/g, "$1")
+        .replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted URL]")
+        .replace(/\bshp[a-z]{2}_[\w-]+/gi, "[redacted token]")
+        .replace(/<[^>]*>[\s\S]*$/g, "[redacted response]");
+      console.error("[gpt-raw] prepare failed", { imageIds, message });
       return Response.json({ error: "Shopify 圖片準備未完成，請確認商店設定或稍後重新匯出；原始圖片及匯出紀錄未變更" }, { status: 502 });
     }
   }

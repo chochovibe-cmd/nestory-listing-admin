@@ -97,8 +97,10 @@ export function readyGptCdnUrl(node: FileNode | null, filename: string): string 
   return basename === filename ? url : null;
 }
 
-async function waitForReady(id: string, filename: string): Promise<string> {
-  for (let attempt = 0; attempt < 6; attempt++) {
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitForReady(id: string, filename: string, wait = sleep): Promise<string> {
+  for (let attempt = 0; attempt < 15; attempt++) {
     const { response, result } = await callShopifyAdminGraphQL<FileQuery>(READ_FILE, { id });
     if (response.ok && !result.errors?.length) {
       const node = result.data?.node ?? null;
@@ -106,16 +108,43 @@ async function waitForReady(id: string, filename: string): Promise<string> {
       const url = readyGptCdnUrl(node, filename);
       if (url) return url;
     }
-    if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 800));
+    if (attempt < 14) await wait(1000);
   }
   throw new Error("Shopify 圖片尚未就緒，請稍後重新匯出");
+}
+
+export type GptCdnUrlCache = {
+  getOrCreate(filename: string, resolve: () => Promise<string>): Promise<string>;
+};
+
+export function createGptCdnUrlCache(ttlMs = 10 * 60 * 1000): GptCdnUrlCache {
+  const entries = new Map<string, { promise: Promise<string>; expiresAt: number }>();
+  return {
+    getOrCreate(filename, resolve) {
+      const now = Date.now();
+      for (const [key, entry] of entries) {
+        if (entry.expiresAt <= now) entries.delete(key);
+      }
+      const existing = entries.get(filename);
+      if (existing) return existing.promise;
+      const promise = Promise.resolve().then(resolve).catch((error) => {
+        if (entries.get(filename)?.promise === promise) entries.delete(filename);
+        throw error;
+      });
+      entries.set(filename, { promise, expiresAt: now + ttlMs });
+      if (entries.size > 500) entries.delete(entries.keys().next().value!);
+      return promise;
+    }
+  };
 }
 
 type ResolveDeps = {
   download?: typeof fetchServerImage;
   lookup?: typeof findFile;
   upload?: typeof uploadProcessedImageToShopifyFiles;
-  ready?: typeof waitForReady;
+  ready?: (id: string, filename: string) => Promise<string>;
+  cache?: GptCdnUrlCache;
+  wait?: (ms: number) => Promise<void>;
 };
 
 /** Test seam: no network in verifier; production always uses the existing safe downloader and uploader. */
@@ -124,20 +153,34 @@ export async function resolveGptCdnImage(source: string, deps: ResolveDeps = {})
   const download = deps.download ?? fetchServerImage;
   const lookup = deps.lookup ?? findFile;
   const upload = deps.upload ?? uploadProcessedImageToShopifyFiles;
-  const ready = deps.ready ?? waitForReady;
+  const wait = deps.wait ?? sleep;
+  const ready = deps.ready ?? ((id, filename) => waitForReady(id, filename, wait));
   const image = await download(source, { maxBytes: 20 * 1024 * 1024 });
   if (!image.ok) throw new Error("來源圖片讀取失敗：" + image.message);
   const filename = gptCdnFilename(image.bytes, image.contentType);
-  const existing = await lookup(filename);
-  if (existing) return readyGptCdnUrl(existing, filename) ?? ready(existing.id, filename);
-  // No blind retry: a network failure may still have created the file.
-  // RAISE_ERROR prevents concurrent requests from creating duplicate copies.
-  const result = await upload({ filename, mimeType: image.contentType, bytes: image.bytes,
-    fileSize: image.bytes.byteLength, duplicateResolutionMode: "RAISE_ERROR" });
-  if (result.ok || result.fileGid) return ready(result.fileGid!, filename);
-  const recovered = await lookup(filename);
-  if (recovered) return readyGptCdnUrl(recovered, filename) ?? ready(recovered.id, filename);
-  throw new Error("Shopify 圖片上傳失敗，請稍後重新匯出");
+  const resolve = async () => {
+    const existing = await lookup(filename);
+    if (existing) return readyGptCdnUrl(existing, filename) ?? ready(existing.id, filename);
+    // No blind retry: a network failure may still have created the file.
+    // RAISE_ERROR prevents concurrent requests from creating duplicate copies.
+    const result = await upload({ filename, mimeType: image.contentType, bytes: image.bytes,
+      fileSize: image.bytes.byteLength, duplicateResolutionMode: "RAISE_ERROR" });
+    if (result.ok || result.fileGid) return ready(result.fileGid!, filename);
+    if (result.code !== "CONFIG") {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        if (attempt > 0) await wait(1500);
+        let recovered: FileNode | null;
+        try { recovered = await lookup(filename); }
+        catch (error) {
+          if (error instanceof Error && error.message.includes("多筆同名")) throw error;
+          continue;
+        }
+        if (recovered) return readyGptCdnUrl(recovered, filename) ?? ready(recovered.id, filename);
+      }
+    }
+    throw new Error("Shopify 圖片上傳失敗，請稍後重新匯出：" + result.error);
+  };
+  return deps.cache ? deps.cache.getOrCreate(filename, resolve) : resolve();
 }
 
 /** Preview must not create real files in production or bypass mock mode. */

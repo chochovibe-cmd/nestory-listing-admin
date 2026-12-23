@@ -278,6 +278,44 @@ await check("R08 「起」、價格區間、只有優惠價、讀不到：都不
   assert.deepEqual(statuses, ["promo_only", "no_price", "not_run", "not_run"]);
 });
 
+await check("R08b 沒有原價的商品：只有一個沒標籤的價格 → 當原價記；有優惠標籤仍不收", () => {
+  const page = makePage();
+  const rec = recorderFor(page);
+  const box = page.document.querySelector(".highlightPrice--x");
+  const show = (html, sub = "") => {
+    page.document.querySelector(".subPrice--x").textContent = sub;
+    box.innerHTML = html;
+  };
+  const num = (n) => '<span class="symbol--x">￥</span><span class="text--x">' + n + "</span>";
+  page.pick("黑色"); page.pick("S"); show(num(128));
+  let now = rec.run(1000).current;
+  assert.deepEqual([now.state, now.base, now.promo], ["recorded", 128, null]);
+  page.pick("M"); show(num("99.5") + "<span>约 TWD 638</span>");
+  now = rec.run(1000).current;
+  assert.deepEqual([now.state, now.base, now.promo], ["recorded", 99.5, null]);
+  // 同價的下一款：等滿 2 秒才收
+  page.pick("白色");
+  assert.equal(rec.run(1000).current.state, "reading");
+  now = rec.run(1400).current;
+  assert.deepEqual([now.state, now.base, now.same_as_previous], ["recorded", 99.5, true]);
+  // 認得與不認得的標籤、「起」、區間都不當原價
+  page.pick("S");
+  for (const html of ['<span class="title--x">平台加补后</span>' + num(50),
+    '<span class="title--x">神秘价</span>' + num(50), num("50起"), num("50-60")]) {
+    show(html);
+    assert.notEqual(rec.run(3000).current.state, "recorded", html);
+  }
+  // 優惠前比較晚才出現：改記優惠前
+  show(num(60)); rec.run(1000);
+  show('<span class="title--x">券后</span>' + num(60), "优惠前 ¥70");
+  now = rec.run(1000).current;
+  assert.deepEqual([now.state, now.base, now.promo], ["recorded", 70, 60]);
+  const out = rec.out();
+  assert.deepEqual(out.variants_flat.map((v) => v.cny_price), [128, 99.5, 70, 99.5]);
+  assert.equal(out.price_cny, 70);
+  assert.equal(out.capture_meta.interact.status, "complete");
+});
+
 await check("R09 重點同款以最新為準；重點後讀不到保留舊值", () => {
   const page = makePage();
   const rec = recorderFor(page);
@@ -694,12 +732,12 @@ await check("B4 沒寫入時加附註；有寫入或一般擷取不加", async (
 
 console.log("\n[G] 版本與註冊");
 
-await check("G1 版本 0.2.6、CAPTURE_BUILD、權限不變、記價程式不點不捲不發請求", () => {
+await check("G1 版本 0.2.8、CAPTURE_BUILD、權限只多下載、記價程式不點不捲不發請求", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.6");
-  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage"]);
+  assert.equal(manifest.version, "0.2.8");
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
   assert.equal(manifest.content_scripts, undefined);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261222-user-record");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261223-review-photos");
   assert.doesNotMatch(read("extension/lib/recordPrices.js"),
     /\.click\(|dispatchEvent|scrollTo|scrollIntoView|\bfetch\s*\(|XMLHttpRequest|sendBeacon|document\.cookie|setTimeout|setInterval|chrome\./);
 });

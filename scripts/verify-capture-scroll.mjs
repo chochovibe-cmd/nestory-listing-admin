@@ -169,12 +169,12 @@ await check("W2 capture.js：不自動捲動，只有使用者選「捲動載入
   assert.ok(!cap.includes("等待 lazy-load 後仍偏少"), "舊警告文字要換掉");
 });
 
-await check("W3 版本 0.2.6、CAPTURE_BUILD、權限不變、沒有 content_scripts", () => {
+await check("W3 版本 0.2.8、CAPTURE_BUILD、權限只多下載、沒有 content_scripts", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.6");
-  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage"]);
+  assert.equal(manifest.version, "0.2.8");
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
   assert.equal(manifest.content_scripts, undefined);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261222-user-record");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261223-review-photos");
 });
 
 console.log("\n[E] 整段擷取（真的 capture.js，詳情圖要捲到才長出來）");

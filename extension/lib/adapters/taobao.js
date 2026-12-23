@@ -908,12 +908,31 @@
     return axes;
   }
 
+  /**
+   * 沒有折扣的商品只有一個價格，但節點 class 一樣叫 highlightPrice。
+   * 價格框裡除了數字沒有任何標籤（券后、平台加补后…）才算原價；有不認得的字就不猜。
+   */
+  function unlabeledSinglePrice(doc) {
+    var box = NestoryCap.domUtil.firstMatch(doc, ["[class*='highlightPrice']"]);
+    if (!box) return null;
+    var around = String((box.parentElement && box.parentElement.textContent) || "");
+    if (ORIGIN_LABEL_RE.test(around) || PROMO_LABEL_RE.test(around)) return null;
+    var text = String(box.textContent || "").replace(/[\s,，]/g, "")
+      .replace(/[约約≈].*$/, "") // 「约 TWD 638」換算價
+      .replace(/^[¥￥]/, "");
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+    var value = Number(text);
+    return value > 0 ? value : null;
+  }
+
   function taobaoReadPrice(doc, host) {
     var S = resolveSelectors(host), dom = NestoryCap.domUtil;
     var prices = extractPrices(doc, S, dom);
     var p = dom.firstMatch(doc, S.price);
     for (var i = 0; i < 3 && p && p.parentElement; i++) p = p.parentElement;
     var text = String((p && p.textContent) || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    var single = prices.onlyPromo ? unlabeledSinglePrice(doc) : null;
+    if (single != null) return { base: single, promo: null, text: text };
     return { base: prices.onlyPromo ? null : prices.price_cny,
       promo: prices.promo_price_cny, text: text };
   }

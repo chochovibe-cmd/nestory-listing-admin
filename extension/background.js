@@ -4,6 +4,12 @@
  * Background only chrome.permissions.contains — never request() from SW.
  */
 
+// VIDEO-SAVE and REVIEW-PHOTOS download in the worker, not in the shop page.
+if (typeof importScripts === "function") {
+  importScripts("lib/saveVideo.js");
+  importScripts("lib/savePhotos.js");
+}
+
 var CAPTURE_FILES = [
   "lib/selectors.js",
   "lib/domUtil.js",
@@ -14,6 +20,7 @@ var CAPTURE_FILES = [
   "lib/adapters/taobao.js",
   "lib/recordPrices.js",
   "lib/buildPayload.js",
+  "lib/collectPhotos.js",
   "content/capture.js"
 ];
 
@@ -327,6 +334,38 @@ async function submitPayload(tabId, payload, settings, recorded) {
   return { ok: result.ok, line: result.line };
 }
 
+// Let the capture result stay readable before the video line replaces it (toast shows 3.2s).
+var VIDEO_TOAST_GAP_MS = 3400;
+
+/** VIDEO-SAVE: start right away because the link expires; report after the capture result. */
+function startVideoSave(tabId, payload) {
+  if (!chrome.downloads || !globalThis.NestorySaveVideo) return function () {};
+  var saving = globalThis.NestorySaveVideo.saveVideos(payload);
+  return async function report() {
+    try {
+      var captured = (await getSettings()).lastResult;
+      var gap = new Promise(function (resolve) { setTimeout(resolve, VIDEO_TOAST_GAP_MS); });
+      var video = await saving;
+      await gap;
+      // Append to "最近結果" only if no other capture has replaced it meanwhile.
+      var latest = (await getSettings()).lastResult;
+      if (captured && latest && latest.at === captured.at) {
+        await chrome.storage.local.set({
+          lastResult: Object.assign({}, latest, { line: latest.line + "｜" + video.line })
+        });
+      }
+      // The tab may already show the next product, so name the one this video belongs to.
+      await showPageToast(
+        tabId,
+        video.kind,
+        (video.kind === "ok" ? "✓ " : "⚠ ") + video.line + "：" + truncate(payload.title || "（無標題）", 24)
+      );
+    } catch (_e) {
+      /* the capture itself is already done */
+    }
+  };
+}
+
 async function captureActiveTab() {
   var settings = await getSettings();
   if (!settings.apiBaseUrl || !settings.captureToken) {
@@ -432,8 +471,8 @@ async function captureActiveTab() {
   }
 
   var payload = injected && injected[0] && injected[0].result;
-  // CAPTURE-RECORD: the page is recording; it sends the result later by message.
-  if (payload && payload.__nestory_recording) return;
+  // CAPTURE-RECORD / REVIEW-PHOTOS: a panel on the page took over; it sends messages later.
+  if (payload && (payload.__nestory_recording || payload.__nestory_photos)) return;
   if (payload && payload.__nestory_cancelled) {
     var cancelledLine = payload.__nestory_cancelled === "expired"
       ? "選擇逾時，請再按一次 Nestory 圖示"
@@ -454,7 +493,9 @@ async function captureActiveTab() {
     return;
   }
 
+  var reportVideo = startVideoSave(tab.id, payload);
   await submitPayload(tab.id, payload, settings);
+  reportVideo(); // Not awaited: a long download must not block the next capture.
   } finally {
     delete captureInFlightByTab[tab.id];
   }
@@ -472,7 +513,10 @@ async function submitRecorded(tabId, payload) {
   if (captureInFlightByTab[tabId]) return { ok: false, line: "擷取中，請稍候" };
   captureInFlightByTab[tabId] = true;
   try {
-    return await submitPayload(tabId, payload, settings, true);
+    var reportVideo = startVideoSave(tabId, payload);
+    var reply = await submitPayload(tabId, payload, settings, true);
+    reportVideo();
+    return reply;
   } finally {
     delete captureInFlightByTab[tabId];
   }
@@ -500,6 +544,15 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     submitRecorded(sender.tab.id, msg.payload).then(sendResponse, function (err) {
       sendResponse({ ok: false, line: "失敗：" + ((err && err.message) || String(err)) });
     });
+    return true;
+  }
+
+  if (msg.type === "NESTORY_SAVE_PHOTO") {
+    if (!sender || sender.id !== chrome.runtime.id || !sender.tab) {
+      sendResponse({ ok: false, reason: "來源不符" });
+      return;
+    }
+    globalThis.NestorySavePhotos.savePhoto(msg).then(sendResponse);
     return true;
   }
 

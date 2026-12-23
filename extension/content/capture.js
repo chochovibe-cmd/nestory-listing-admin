@@ -76,6 +76,12 @@
     return { __nestory_recording: "active" };
   }
 
+  // REVIEW-PHOTOS: same rule for an open photo panel (both panels use the bottom-left corner).
+  if (globalThis.__nestoryPhotoCollector) {
+    globalThis.__nestoryPhotoCollector.notifyActive();
+    return { __nestory_photos: "active" };
+  }
+
   var RELOAD_MESSAGE = "外掛剛更新過，請重新整理頁面再記一次";
 
   function buildNow() {
@@ -314,6 +320,7 @@
           out.detail_image_urls = later.detail_image_urls;
         }
         if (!out.source_reviews && later.source_reviews) out.source_reviews = later.source_reviews;
+        if (!(out.video_urls || []).length && later.video_urls) out.video_urls = later.video_urls;
       } catch (_e) {}
       warnSparseDetails(out);
       sending = true;
@@ -361,7 +368,7 @@
     step();
   }
 
-  function chooseCaptureMode(recordCount) {
+  function chooseCaptureMode(recordCount, canCollectPhotos) {
     return new Promise(function (resolve) {
       var host = document.createElement("div");
       host.id = "__nestory_capture_choice";
@@ -391,6 +398,9 @@
         ["scroll", "捲動載入詳情圖後擷取"],
         ["cancel", "取消"]
       ];
+      if (canCollectPhotos) {
+        options.splice(2, 0, ["photos", "收集評論實拍圖"]);
+      }
       if (recordCount > 0) {
         options.unshift(["record", "邊點邊記各款價格（" + recordCount + " 款沒有價格）"]);
       }
@@ -440,12 +450,20 @@
       recordCount = 0;
     }
 
-    var mode = await chooseCaptureMode(recordCount);
+    var canCollectPhotos = typeof NestoryCap.canCollectPhotos === "function" && NestoryCap.canCollectPhotos();
+    var mode = await chooseCaptureMode(recordCount, canCollectPhotos);
     if (mode === "cancel" || mode === "expired") return { __nestory_cancelled: mode };
     if (mode === "record") {
       // Return right away: the MV3 worker must not wait for the user to finish.
       startRecording(recordPayload);
       return { __nestory_recording: "started" };
+    }
+
+    if (mode === "photos") {
+      var photoTitle = "";
+      try { photoTitle = buildNow().title; } catch (_e1) {}
+      await NestoryCap.startPhotoCollector(photoTitle);
+      return { __nestory_photos: "started" };
     }
 
     // A user can choose near the end of the panel's wait. Refresh the worker's

@@ -108,6 +108,8 @@ const scripts = [
   "scripts/verify-4e.mjs",
   "scripts/verify-4f.mjs",
   "scripts/verify-gpt-handoff.mjs",
+  // GPT-RECAPTURE: a re-captured product returns to 待匯出 with its new 款式 / images.
+  "scripts/verify-gpt-recapture.mjs",
   // OPENROUTER: text AI calls via OpenRouter when OPENROUTER_API_KEY is set.
   "scripts/verify-openrouter.mjs",
   // COPY-A: AI cost bookkeeping, AI health banner, three-stage copy.

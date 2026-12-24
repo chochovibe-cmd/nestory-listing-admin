@@ -5,6 +5,7 @@ import {
   completeCaptureDraftImages,
   createCaptureDraft
 } from "@/lib/import/createCaptureDraft";
+import { completeGptRecaptureImages } from "@/lib/import/gptRecapture";
 import type { CaptureImportBody } from "@/lib/import/captureTypes";
 
 /**
@@ -65,7 +66,25 @@ export async function POST(request: NextRequest) {
   }
 
   if (result.status === "exists" || result.status === "refreshed") {
-    return Response.json(result, { status: 200 });
+    const job = "recaptureImages" in result ? result.recaptureImages : null;
+    const payload: Record<string, unknown> = { ...result };
+    delete payload.recaptureImages;
+    const response = Response.json(payload, { status: 200 });
+    if (job) {
+      after(async () => {
+        try {
+          await completeGptRecaptureImages({
+            serviceSupabase,
+            userId: auth.userId,
+            draftId: result.draft_id,
+            job
+          });
+        } catch {
+          // Failed URLs stay out of the stored list, so the next capture retries them.
+        }
+      });
+    }
+    return response;
   }
 
   if (result.status === "created") {

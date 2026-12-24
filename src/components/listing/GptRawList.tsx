@@ -10,6 +10,7 @@ import { undoArchiveDrafts, UNDO_TOAST_MS } from "@/lib/drafts/quickUndo";
 import { GptCostPanel } from "@/components/listing/GptCostPanel";
 import { costInput, getCostChanges, type CostChange } from "@/lib/csv/gptCostFill";
 import { isVariantPriceConfirmed } from "@/lib/shopify/publishReadiness";
+import { gptRecaptureItems, readGptRecapture } from "@/lib/import/gptRecaptureSummary";
 import { gptPrepareRetryDelay } from "@/lib/csv/gptExportRetry";
 
 function timestamp(value?: string | null) {
@@ -274,17 +275,20 @@ export function GptRawList({ products, captureUnsentIds }: { products: GptRawLis
         detailImageCount: (p.product_images ?? []).filter((item) => item.image_type === "detail").length,
         shopifyProductId: null
       });
+      const recapture = exported ? null : readGptRecapture(p.capture_server);
       return <Fragment key={p.id}><div className={`lib-row${panelOpen ? " has-cost-panel" : ""}`}>
         <input className="rc-checkbox" type="checkbox" aria-label={`選取 ${title}`} checked={selected.has(p.id)} disabled={Boolean(busy)} onChange={() => setSelected((prev) => { const next = new Set(prev); if (next.has(p.id)) next.delete(p.id); else next.add(p.id); return next; })} />
         {imageUrl ? <img className="lib-thumb" style={{ width: 48, height: 48 }} src={imageUrl} alt="" /> : <span className="lib-thumb lib-thumb--empty" style={{ width: 48, height: 48 }}>—</span>}
         <div className="lib-body">
           <div className="lib-title" style={{ display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{p.source_url ? <a href={p.source_url} target="_blank" rel="noopener noreferrer">{title}</a> : title}</div>
           <div className="lib-meta"><span className="lib-meta-text">{p.source_platform} · {variants.length} 款 · {costs.length ? `成本 ¥${min}${min === max ? "" : `–¥${max}`}` : "成本未抓到"} · 送出 {timestamp(p.gpt_handoff_at)}{p.gpt_exported_at ? ` · 已匯出 ${timestamp(p.gpt_exported_at)}` : ""}</span>
+            {recapture ? <span className="schip schip--ok" data-testid="gpt-recapture-chip">有更新</span> : null}
             {warnings ? <span className="schip schip--warn" style={{ maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere" }}>{warnings}</span> : null}
             {captureHealth.incomplete ? <span className="schip schip--error" data-testid="capture-health-chip" style={{ maxWidth: "100%", whiteSpace: "normal", overflowWrap: "anywhere" }}>
               ⚠ 抓取可能不完整，建議重抓：{captureHealth.issues.map((issue) => issue.label).join("、")}
             </span> : null}
           </div>
+          {recapture ? <div className="lib-meta" data-testid="gpt-recapture-summary"><span className="lib-meta-text" style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{gptRecaptureItems(recapture).join(" · ")}</span></div> : null}
         </div>
         <div className="lib-actions">
           {variants.length > 0 && <button type="button" className="mini-btn" disabled={Boolean(busy)} aria-expanded={panelOpen} aria-controls={`gpt-cost-${p.id}`} onClick={() => setOpenPanels((prev) => ({ ...prev, [p.id]: !panelOpen }))}>{panelOpen ? "收合成本" : missing ? `填成本（${missing} 空）` : "改成本"}</button>}

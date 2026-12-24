@@ -869,7 +869,8 @@ await check("CF30 refresh messages, DB writes (variants then draft), failures re
   }
 
   const create = read("src/lib/import/createCaptureDraft.ts");
-  const refillAt = create.indexOf("if (refill) return refill;");
+  // GPT-RECAPTURE §7: filling blank fields no longer returns before the refresh.
+  const refillAt = create.indexOf("const refill = await refillEmptyCaptureFields(");
   assert.ok(refillAt > 0 && create.indexOf("refreshExistingCaptureDraft(", refillAt) > refillAt);
   const route = read("src/app/api/import/product-page/route.ts");
   const branch = route.indexOf('result.status === "refreshed"');

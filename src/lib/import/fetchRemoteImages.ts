@@ -118,6 +118,8 @@ export async function fetchAndStoreCaptureImages(input: {
   detailImageUrls: string[];
   /** CAP-2.6 / 88: unique SKU option thumb URLs */
   variantImageUrls?: string[];
+  /** GPT-RECAPTURE: first sort_order per type, so added images follow the stored ones. */
+  sortOrderStart?: Partial<Record<CaptureImageType, number>>;
 }): Promise<FetchRemoteImagesResult> {
   const warnings: string[] = [];
   const results: ImageFetchItemResult[] = [];
@@ -151,7 +153,7 @@ export async function fetchAndStoreCaptureImages(input: {
     const u = url.trim();
     if (!u || scheduled.has(u)) return;
     scheduled.add(u);
-    jobs.push({ url: u, image_type, sort_order });
+    jobs.push({ url: u, image_type, sort_order: (input.sortOrderStart?.[image_type] ?? 0) + sort_order });
   }
   main.forEach((url, i) => schedule(url, "main", i));
   detail.forEach((url, i) => schedule(url, "detail", i));

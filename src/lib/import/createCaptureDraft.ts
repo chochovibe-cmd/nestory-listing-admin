@@ -16,6 +16,11 @@ import type {
 import { mapCaptureToDraftFields } from "@/lib/import/mapCaptureFields";
 import { refreshExistingCaptureDraft } from "@/lib/import/refreshCapture";
 import {
+  applyGptRecapture,
+  isGptRecaptureDraft,
+  type GptRecaptureImageJob
+} from "@/lib/import/gptRecapture";
+import {
   applyVariantImageIds,
   fetchAndStoreCaptureImages
 } from "@/lib/import/fetchRemoteImages";
@@ -33,6 +38,8 @@ export type CreateCaptureDraftResult =
   | CaptureImportExists
   | CaptureImportUpdated
   | CaptureImportRefreshed
+  /** GPT-RECAPTURE: internal only — the route strips it from the JSON and runs it with after(). */
+  | (CaptureImportRefreshed & { recaptureImages: GptRecaptureImageJob })
   | { ok: false; error: string; message: string; status: number };
 
 function isBlankText(value: unknown): boolean {
@@ -129,7 +136,12 @@ async function refillEmptyCaptureFields(input: {
   draftId: string;
   sourceUrl: string;
   body: CaptureImportBody;
-}): Promise<CaptureImportUpdated | null> {
+}): Promise<{
+  result: CaptureImportUpdated | null;
+  filledBits: string[];
+  writeFailed: boolean;
+}> {
+  const nothing = { result: null, filledBits: [] as string[], writeFailed: false };
   const mapped = mapCaptureToDraftFields(input.body, { userId: input.userId });
   const hasNewSpec = !isBlankText(mapped.draftRow.spec_text);
   const hasNewBrand = !isBlankText(mapped.draftRow.product_brand);
@@ -137,7 +149,7 @@ async function refillEmptyCaptureFields(input: {
   const hasNewDims = Array.isArray(mappedDims) && mappedDims.length > 0;
   const hasNewVariants = mapped.variantRows.length > 0;
   if (!hasNewSpec && !hasNewBrand && !hasNewDims && !hasNewVariants) {
-    return null;
+    return nothing;
   }
 
   const { data: draft, error: draftError } = await input.serviceSupabase
@@ -145,13 +157,13 @@ async function refillEmptyCaptureFields(input: {
     .select("id, spec_text, product_brand, variant_dimensions")
     .eq("id", input.draftId)
     .maybeSingle();
-  if (draftError || !draft?.id) return null;
+  if (draftError || !draft?.id) return nothing;
 
   const { count: variantCount, error: countError } = await input.serviceSupabase
     .from("product_variants")
     .select("id", { count: "exact", head: true })
     .eq("draft_id", input.draftId);
-  if (countError) return null;
+  if (countError) return nothing;
 
   const specEmpty = isBlankText(draft.spec_text);
   const brandEmpty = isBlankText(draft.product_brand);
@@ -174,6 +186,7 @@ async function refillEmptyCaptureFields(input: {
   }
 
   let variantsWritten = 0;
+  let writeFailed = false;
   const warnings = [...mapped.warnings];
 
   if (variantsEmpty && hasNewVariants) {
@@ -190,6 +203,7 @@ async function refillEmptyCaptureFields(input: {
       assignVariantSkus(input.draftId, withDraft)
     );
     if (!vr.ok) {
+      writeFailed = true;
       warnings.push(`款式補寫失敗：${vr.error}`);
     } else {
       variantsWritten = vr.inserted;
@@ -198,7 +212,7 @@ async function refillEmptyCaptureFields(input: {
   }
 
   if (Object.keys(patch).length === 0 && variantsWritten === 0) {
-    return null;
+    return { ...nothing, writeFailed };
   }
 
   if (Object.keys(patch).length > 0) {
@@ -207,26 +221,38 @@ async function refillEmptyCaptureFields(input: {
       .update(patch)
       .eq("id", input.draftId);
     if (patchError) {
+      writeFailed = true;
       warnings.push(`補寫規格欄位失敗：${patchError.message}`);
-      if (variantsWritten === 0) return null;
+      if (variantsWritten === 0) return { ...nothing, writeFailed };
     }
   }
 
   return {
-    ok: true,
-    status: "updated",
-    draft_id: input.draftId,
-    open_path: openPathForDraft(input.draftId),
-    message: `已補上空白欄位：${filledBits.join("、")}`,
-    filled: {
-      ...mapped.filled,
-      spec_text: Boolean(patch.spec_text) || mapped.filled.spec_text,
-      product_brand: Boolean(patch.product_brand) || mapped.filled.product_brand,
-      variants: variantsWritten || mapped.filled.variants
-    },
-    warnings
+    filledBits,
+    writeFailed,
+    result: {
+      ok: true,
+      status: "updated",
+      draft_id: input.draftId,
+      open_path: openPathForDraft(input.draftId),
+      message: `已補上空白欄位：${filledBits.join("、")}`,
+      filled: {
+        ...mapped.filled,
+        spec_text: Boolean(patch.spec_text) || mapped.filled.spec_text,
+        product_brand: Boolean(patch.product_brand) || mapped.filled.product_brand,
+        variants: variantsWritten || mapped.filled.variants
+      },
+      warnings
+    }
   };
 }
+
+const RECAPTURE_FAILED = {
+  ok: false,
+  error: "recapture_failed",
+  message: "更新舊資料失敗，請再抓一次",
+  status: 500
+} as const;
 
 export async function createCaptureDraft(input: {
   serviceSupabase: any;
@@ -271,6 +297,12 @@ export async function createCaptureDraft(input: {
   }
 
   if (existing) {
+    let gptDraft: boolean;
+    try {
+      gptDraft = await isGptRecaptureDraft(input.serviceSupabase, existing.id);
+    } catch {
+      return RECAPTURE_FAILED;
+    }
     const refill = await refillEmptyCaptureFields({
       serviceSupabase: input.serviceSupabase,
       userId: input.userId,
@@ -278,13 +310,40 @@ export async function createCaptureDraft(input: {
       sourceUrl,
       body: input.body
     });
-    if (refill) return refill;
-    // CAPTURE-FIX: nothing empty to refill → refresh price / stock state from this capture.
+    // GPT-RECAPTURE: handed to GPT and not published → merge the changes and re-queue for export.
+    if (gptDraft) {
+      if (refill.writeFailed) return RECAPTURE_FAILED;
+      const recapture = await applyGptRecapture({
+        serviceSupabase: input.serviceSupabase,
+        draftId: existing.id,
+        userId: input.userId,
+        body: input.body,
+        fieldsFilled: refill.filledBits
+      });
+      if (!recapture) return RECAPTURE_FAILED;
+      const found = {
+        ok: true as const,
+        draft_id: existing.id,
+        open_path: openPathForDraft(existing.id),
+        message: recapture.message
+      };
+      if (!recapture.changed) return { ...found, status: "exists" };
+      const refreshedResult = { ...found, status: "refreshed" as const, refreshed: recapture.refreshed };
+      return recapture.images ? { ...refreshedResult, recaptureImages: recapture.images } : refreshedResult;
+    }
+    // Variants were just written from this capture, so there is nothing left to refresh.
+    if (refill.filledBits.includes("款式")) return refill.result!;
+    // CAPTURE-FIX: refresh price / stock state from this capture, also after filling spec / brand.
     const refreshed = await refreshExistingCaptureDraft({
       serviceSupabase: input.serviceSupabase,
       draftId: existing.id,
       body: input.body
     });
+    if (refill.result) {
+      return refreshed
+        ? { ...refill.result, message: `${refill.result.message}；${refreshed.message}` }
+        : refill.result;
+    }
     if (refreshed) {
       return {
         ok: true,

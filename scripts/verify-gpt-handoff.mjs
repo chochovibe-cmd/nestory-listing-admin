@@ -10,7 +10,7 @@ register(pathToFileURL(path.join(root, "scripts/publish-guard-loader.mjs")).href
 const read = (name) => fs.readFileSync(path.join(root, name), "utf8");
 const mod = await import(pathToFileURL(path.join(root, "src/lib/csv/gptRawExport.ts")).href);
 const { buildGptRawCsv, gptPriceWarnings, gptPriceWarningsFromCosts } = mod;
-const EXPECTED_HEADERS = ["商品編號", "來源平台", "來源連結", "原始標題", "品牌", "IP", "角色", "規格參數", "備註", "影片連結", "主圖", "詳情圖", "價格提醒", "選項1名稱", "選項1", "選項2名稱", "選項2", "選項3名稱", "選項3", "SKU", "成本（人民幣）", "促銷價（人民幣）", "來源庫存", "來源狀態", "款式圖"];
+const EXPECTED_HEADERS = ["商品編號", "來源平台", "來源連結", "原始標題", "品牌", "IP", "角色", "規格參數", "備註", "影片連結", "主圖", "詳情圖", "價格提醒", "選項1名稱", "選項1", "選項2名稱", "選項2", "選項3名稱", "選項3", "SKU", "成本（人民幣）", "促銷價（人民幣）", "來源庫存", "來源狀態", "款式圖", "更新狀態", "本次更新內容", "款式更新"];
 const base = (id, extra = {}) => ({
   id: `${id}1234567890`, source_url: "https://example.test/item", source_platform: "淘寶", title_zh: "生成後標題",
   taobao_title: "較舊標題", original_title: "原始\"標題\r\n第二行", product_brand: "品牌", ip_name: "IP", character_name: "角色",
@@ -60,7 +60,7 @@ check("三款各一列，編號標題重複，平台至提醒僅首列填寫", (
   assert.deepEqual(rows.slice(1).map((row) => row[21]), ["2.5", "3.5", "4.5"]);
   assert.equal(rows[2][19], "");
   assert.equal(rows[2][22], "");
-  assert.equal(rows[2].length, 25);
+  assert.equal(rows[2].length, 28);
 });
 
 check("無款式一列且取商品成本；佔位成本空白並提示未抓到", () => {

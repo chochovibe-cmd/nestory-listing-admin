@@ -1,5 +1,6 @@
 import type { ProductDraft, ProductImage, ProductVariantRow } from "@/types/domain";
 import { isVariantPriceConfirmed } from "@/lib/shopify/publishReadiness";
+import { gptRecaptureItems, readGptRecapture, type GptRecapture } from "@/lib/import/gptRecaptureSummary";
 
 export interface GptRawProduct extends ProductDraft {
   product_images: ProductImage[];
@@ -24,7 +25,8 @@ export type GptRawListItem = Pick<ProductDraft,
 export const GPT_RAW_HEADERS = [
   "商品編號", "來源平台", "來源連結", "原始標題", "品牌", "IP", "角色", "規格參數", "備註", "影片連結",
   "主圖", "詳情圖", "價格提醒", "選項1名稱", "選項1", "選項2名稱", "選項2", "選項3名稱", "選項3",
-  "SKU", "成本（人民幣）", "促銷價（人民幣）", "來源庫存", "來源狀態", "款式圖"
+  "SKU", "成本（人民幣）", "促銷價（人民幣）", "來源庫存", "來源狀態", "款式圖",
+  "更新狀態", "本次更新內容", "款式更新"
 ] as const;
 
 const text = (value: unknown): string => value == null ? "" : String(value);
@@ -37,10 +39,39 @@ const usableCost = (value: unknown): string => {
   const n = numeric(value);
   return n == null || n <= 0.01 ? "" : String(value);
 };
-const orderedImages = (p: GptRawProduct, type: "main" | "detail") =>
+const listedImages = (p: GptRawProduct, type: "main" | "detail") =>
   (p.product_images ?? []).filter((image) => image.image_type === type)
     .slice().sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id))
-    .map((image) => (image.processed_file_url || image.original_file_url || "").trim()).filter(Boolean);
+    .map((image) => ({ id: image.id, url: (image.processed_file_url || image.original_file_url || "").trim() }))
+    .filter((image) => image.url);
+const orderedImages = (p: GptRawProduct, type: "main" | "detail") => listedImages(p, type).map((image) => image.url);
+
+/** GPT-RECAPTURE:「本次更新內容」, naming new images by their number in the 主圖／詳情圖 cells. */
+function recaptureSummaryCell(product: GptRawProduct, record: GptRecapture): string {
+  const imageLine = (type: "main" | "detail", ids: string[], name: string) => {
+    const numbers = listedImages(product, type)
+      .flatMap((image, index) => ids.includes(image.id) ? [`${name}${index + 1}`] : []);
+    return numbers.length ? [`新${name}：${numbers.join("、")}`] : [];
+  };
+  return gptRecaptureItems(record, {
+    imageLines: [
+      ...imageLine("main", record.new_main_image_ids, "主圖"),
+      ...imageLine("detail", record.new_detail_image_ids, "詳情圖")
+    ],
+    priceLines: record.price_changes.map((c) => `來源價格變動：${c.label} ${c.from}→${c.to}`)
+  }).join("\n");
+}
+
+/** GPT-RECAPTURE:「款式更新」for one variant row. */
+function recaptureVariantCell(record: GptRecapture, variant: ProductVariantRow): string {
+  const label = [variant.option1_value, variant.option2_value, variant.option3_value]
+    .map((value) => text(value).trim()).filter(Boolean).join(" / ");
+  if (record.removed.includes(label)) return "來源已下架";
+  if (record.sold_out.includes(label)) return "售完";
+  const added = record.added.find((entry) => entry.sku === variant.sku);
+  if (added) return added.kind === "restock" ? "補貨" : "新增";
+  return record.back_in_stock.includes(label) ? "恢復有貨" : "";
+}
 
 function captureMetadata(product: GptRawProduct) {
   const capture = product.raw_capture && typeof product.raw_capture === "object" ? product.raw_capture as Record<string, unknown> : {};
@@ -111,6 +142,7 @@ export function buildGptRawCsv(products: GptRawProduct[]): string {
     const title = text(product.original_title || product.taobao_title);
     const warnings = gptPriceWarnings(product);
     const metadata = captureMetadata(product);
+    const recapture = readGptRecapture((product.raw_capture as { server?: unknown } | null | undefined)?.server);
     const common = [
       product.source_platform, product.source_url, title, product.product_brand, product.ip_name, product.character_name,
       product.spec_text, product.note, (product.video_urls ?? []).join("\n"),
@@ -131,7 +163,10 @@ export function buildGptRawCsv(products: GptRawProduct[]): string {
         text(capturedVariant?.promo_price_cny ?? (!variant ? metadata.productPromoPrice : "")),
         text(variant?.source_options?.stock?.quantity ?? capturedVariant?.source_quantity),
         (variant?.source_options?.stock?.status ?? capturedVariant?.source_stock_status) === "in_stock" ? "有貨" : (variant?.source_options?.stock?.status ?? capturedVariant?.source_stock_status) === "sold_out" ? "售完" : "不明",
-        variantImageUrl
+        variantImageUrl,
+        recapture ? "更新既有商品，不要新建" : "",
+        recapture && index === 0 ? recaptureSummaryCell(product, recapture) : "",
+        recapture && variant ? recaptureVariantCell(recapture, variant) : ""
       ];
       rows.push(values.map(text));
     });

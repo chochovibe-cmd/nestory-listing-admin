@@ -50,7 +50,7 @@ export function readExcludedVariants(rawCapture: unknown): ExcludedVariantEntry[
   );
 }
 
-function addToDimensions(dimensions: Dimension[], row: Record<string, unknown>): Dimension[] {
+export function addToDimensions(dimensions: Dimension[], row: Record<string, unknown>): Dimension[] {
   const next = dimensions.map((d) => ({ ...d, ...(d.values ? { values: [...d.values] } : {}) }));
   for (const axis of [1, 2, 3]) {
     const name = typeof row[`option${axis}_name`] === "string" ? (row[`option${axis}_name`] as string).trim() : "";

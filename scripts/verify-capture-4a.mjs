@@ -156,11 +156,11 @@ await check("A7 整頁擷取：captureTaobao 與 buildCapturePayload 都帶 sour
   assert.equal(body.source_reviews.total_text, "200+");
 });
 
-await check("A8 外掛版本 0.2.8、CAPTURE_BUILD 更新、只多下載權限", () => {
+await check("A8 外掛版本 0.2.10、CAPTURE_BUILD 更新、只多下載權限", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.8");
+  assert.equal(manifest.version, "0.2.10");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261223-review-photos");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261224-scroll-addon");
   const taobao = read("extension/lib/adapters/taobao.js");
   const start = taobao.indexOf("function taobaoSourceReviews");
   assert.ok(start > 0, "taobao.js 要有 function taobaoSourceReviews");

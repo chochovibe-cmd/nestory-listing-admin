@@ -32,7 +32,7 @@ const DONE = { state: "complete", mime: "video/mp4", fileSize: 5e6, exists: true
 /** `outcome(n)` gives the final item of the n-th download, or null to stay in progress. */
 function harness({ outcome = () => DONE, response = { ok: true, status: "created", filled: {} }, payload } = {}) {
   const state = { store: { apiBaseUrl: "http://localhost:3000", captureToken: "t" },
-    items: [], asked: [], removed: [], toasts: [], posts: 0 };
+    items: [], asked: [], removed: [], toasts: [], posts: 0, bodies: [] };
   let clock = 0;
   let onMessage;
   const chrome = {
@@ -66,9 +66,10 @@ function harness({ outcome = () => DONE, response = { ok: true, status: "created
   };
   const ctx = { chrome, URL, structuredClone,
     setTimeout(fn, ms) { clock += ms; return setTimeout(fn, 0); },
-    async fetch() { state.posts++; if (response instanceof Error) throw response; return { status: 200, async json() { return response; } }; } };
+    async fetch(_url, init) { state.posts++; state.bodies.push(JSON.parse(init.body)); if (response instanceof Error) throw response; return { status: 200, async json() { return response; } }; } };
   vm.createContext(ctx);
   vm.runInContext(read("extension/lib/saveVideo.js"), ctx);
+  vm.runInContext(read("extension/lib/savePhotos.js"), ctx);
   vm.runInContext(read("extension/background.js"), ctx);
   const settle = async () => {
     for (let i = 0; i < 400; i++) await new Promise((r) => setTimeout(r, 0));
@@ -103,11 +104,10 @@ await check("V2 只收影片檔；blob、串流、YouTube、其他副檔名都�
   assert.equal(h.ctx.NestorySaveVideo.listVideos(undefined).length, 0);
 });
 
-await check("V3 沒影片：提示、不下載", async () => {
+await check("V3 沒影片：不提示、不下載", async () => {
   const h = harness();
   const out = await h.save(undefined);
-  assert.equal(out.kind, "warn");
-  assert.ok(out.line.startsWith("這件沒看到影片"));
+  assert.equal(out, null);
   assert.equal(h.state.asked.length, 0);
 });
 
@@ -115,10 +115,11 @@ await check("V4 同一支影片（網址簽章不同、換機房）不重複存"
   const h = harness();
   await h.save([clip("x", "1")]);
   const again = await h.save([clip("x", "2").replace("video-zb", "video-sh")]);
-  assert.deepEqual({ ...again }, { kind: "ok", line: "1 支影片之前存過" });
+  assert.equal(again, null);
   assert.equal(h.state.asked.length, 1);
   h.state.items.length = 0; // 清掉 Chrome 下載紀錄，仍記得存過
-  assert.equal((await h.save([clip("x", "3")])).line, "1 支影片之前存過");
+  assert.equal(await h.save([clip("x", "3")]), null);
+  assert.equal(h.state.asked.length, 1);
 });
 
 await check("V5 檔案已不在原位 → 再存一次；上次失敗 → 再試一次", async () => {
@@ -193,6 +194,28 @@ await check("B3 邊點邊記價格的送出也會存影片，而且不用等影�
   const reply = await h.send({ type: "NESTORY_SUBMIT_RECORDED", payload: { title: "T", video_urls: [clip("x")] } });
   assert.equal(reply.ok, true);
   assert.equal(h.state.items[0].state, "in_progress");
+});
+
+await check("B5 沒影片也沒實拍圖：只有擷取結果，不多跳提示、最近結果不加字", async () => {
+  for (const review_photos of [undefined, { product_id: "1", urls: [] }]) {
+    const h = harness({ payload: { title: "T", review_photos } });
+    await h.click();
+    assert.equal(h.state.toasts.length, 2, h.state.toasts.join(" / ")); // 擷取中、已擷取
+    assert.ok(!h.state.store.lastResult.line.includes("｜"));
+  }
+});
+
+await check("B6 擷取時實拍圖直接存、跟影片合成一句；清單不送到 Nestory", async () => {
+  const photo = "https://gw.alicdn.com/bao/uploaded/i2/O1CN01e_!!4611686018427381407-0-rate.jpg";
+  const h = harness({
+    outcome: () => ({ ...DONE, mime: "" }),
+    payload: { title: "米菲燈", video_urls: [clip("x")], review_photos: { product_id: "12", urls: [photo] } }
+  });
+  await h.click();
+  assert.ok(h.state.asked.some((a) => a.url === photo && a.filename === "實拍圖收集/米菲燈（12）/米菲燈_01.jpg"));
+  assert.ok(h.state.toasts.at(-1).includes("✓ 已存 1 支影片到「下載／潮巢影片」；已存 1 張實拍圖到「實拍圖收集」：米菲燈"));
+  assert.equal(h.state.bodies.length, 1);
+  assert.equal("review_photos" in h.state.bodies[0], false);
 });
 
 await check("B4 取消、開始記價、解析失敗：不下載", async () => {

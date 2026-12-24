@@ -457,10 +457,10 @@ await check("CF15 background.js / selectors.js / manifest.json", () => {
   assert.ok(bg.includes("json.message"));
   assert.ok(!bg.includes("lib/interactSku.js"));
   assert.ok(bg.includes("款式價格未完整取得"));
-  assert.ok(read("extension/lib/selectors.js").includes('CAPTURE_BUILD = "capture-20261223-review-photos"'));
+  assert.ok(read("extension/lib/selectors.js").includes('CAPTURE_BUILD = "capture-20261224-scroll-addon"'));
   const manifestText = read("extension/manifest.json");
   const manifest = JSON.parse(manifestText);
-  assert.equal(manifest.version, "0.2.8");
+  assert.equal(manifest.version, "0.2.10");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
   assert.equal(manifest.content_scripts, undefined);
   // No `world` setting anywhere (e.g. "world": "MAIN"). The host pattern *://world.taobao.com/* is

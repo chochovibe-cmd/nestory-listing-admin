@@ -139,22 +139,19 @@
     }
   }
 
+  /** null = nothing new to report (no video, or saved before): the owner wants no message then. */
   function summarize(results) {
-    if (!results.length) {
-      return { kind: "warn", line: "這件沒看到影片（有影片的話，先按播放再擷取）" };
-    }
     function count(state) {
       return results.filter(function (r) { return r.state === state; }).length;
     }
     var parts = [];
     if (count("saved")) parts.push("已存 " + count("saved") + " 支影片到「下載／" + FOLDER + "」");
-    if (count("have")) parts.push(count("have") + " 支影片之前存過");
     if (count("pending")) parts.push(count("pending") + " 支影片還在下載");
     var failed = results.filter(function (r) { return r.state === "failed"; });
     if (failed.length) {
       parts.push(failed.length + " 支影片沒存成功（" + failed[0].reason + "）");
     }
-    return { kind: failed.length ? "warn" : "ok", line: parts.join("，") };
+    return parts.length ? { kind: failed.length ? "warn" : "ok", line: parts.join("，") } : null;
   }
 
   /** Never throws: a video problem must not affect the product capture. */

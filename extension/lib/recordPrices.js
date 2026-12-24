@@ -1,5 +1,5 @@
 /**
- * CAPTURE-RECORD：使用者自己點款式，外掛只讀畫面上的文字、記下各款價格。
+ * CAPTURE-RECORD：使用者自己點款式，外掛只讀畫面上的文字、記下各款價格；讀不到的可以手填。
  * 純函式＋狀態機：不點、不捲、不發請求、不用計時器、不用 chrome API。
  * 寧可不記，不可記錯。
  */
@@ -7,8 +7,17 @@
   var Cap = root.NestoryCap || (root.NestoryCap = {});
 
   var SOURCE = "recorder.user_selected";
-  var STABLE_MS = 600;
-  var SAME_PRICE_WAIT_MS = 2000;
+  var TYPED = "recorder.user_typed";
+  // 價格換了之後要停多久才收；「讀不到」和「上一款還沒讀完就換款」用較久的。
+  var STABLE_MS = 300;
+  var CAREFUL_STABLE_MS = 600;
+  // 價格跟上一款一樣：分不出是同價還是還沒換，要多等一下。頁面證明自己換得快才縮短。
+  var SAME_WAIT_FAST_MS = 600;
+  var SAME_WAIT_MS = 1000;
+  var SAME_WAIT_SLOW_MS = 2000;
+  var FAST_LATENCY_MS = 300;
+  var FAST_SAMPLES = 3;
+  var MAX_LATENCY_MS = 5000; // 更久的變動不是換款造成的
   var MISSING_WARNING = "sku: 個別未優惠價未完整取得";
   var RANGE_RE = /[¥￥]\s*\d+(?:\.\d+)?\s*[-~～–—至]\s*[¥￥]?\s*\d/;
 
@@ -26,9 +35,18 @@
   }
   function countRowsNeedingPrice(payload) {
     if (!payload ||
-        (payload.source_platform !== "taobao" && payload.source_platform !== "tmall") ||
-        !Array.isArray(payload.variants_flat) || payload.variants_flat.length < 2) return 0;
-    return payload.variants_flat.filter(needsPrice).length;
+        (payload.source_platform !== "taobao" && payload.source_platform !== "tmall")) return 0;
+    var rows = Array.isArray(payload.variants_flat) ? payload.variants_flat : [];
+    // 單款商品：整件都沒讀到價格才需要（只能手填）。
+    if (rows.length < 2) return !positive(payload.price_cny) && (!rows.length || needsPrice(rows[0])) ? 1 : 0;
+    return rows.filter(needsPrice).length;
+  }
+
+  /** 手填的價格 → 數字；看不懂回 null。接受全形數字、¥、千分位逗號。 */
+  function parseTyped(text) {
+    var s = String(text || "").normalize("NFKC").replace(/[¥￥\s]/g, "").replace(/,(?=\d{3}(?:\D|$))/g, "");
+    if (!/^\d{1,6}(?:\.\d{1,2})?$/.test(s)) return null;
+    return Number(s) > 0 ? Number(s) : null;
   }
 
   function nameKey(v) {
@@ -157,11 +175,11 @@
         var promo = positive(record.promo) && record.promo !== record.base ? record.promo : null;
         row.cny_price = record.base;
         row.promo_price_cny = promo;
-        row.price_source = SOURCE;
+        row.price_source = record.typed ? TYPED : SOURCE;
         row.promo_price_source = promo == null ? null : SOURCE + ".promo";
         row.price_confidence = "interact_verified";
         row.price_candidates = (Array.isArray(row.price_candidates) ? row.price_candidates : [])
-          .concat([{ source: SOURCE, kind: "base", value: record.base }]);
+          .concat([{ source: row.price_source, kind: "base", value: record.base }]);
         report.status = "ok";
         report.base = record.base;
         report.promo = promo;
@@ -179,6 +197,16 @@
       }
       reportRows.push(report);
     });
+
+    if (!rows.length) { // 沒有款式的商品：手填的就是整件的價格
+      if (records[0]) {
+        out.price_cny = records[0].base;
+        var single = out.capture_meta || (out.capture_meta = {});
+        single.price_source = TYPED;
+        single.price_confidence = "structured_min";
+      }
+      return out;
+    }
 
     var live = rows.filter(function (row) { return !isSoldOut(row); });
     var allPriced = live.every(function (row) { return positive(row.cny_price); });
@@ -218,26 +246,57 @@
     var host = options.host || "";
     var now = options.now || Date.now;
     var rows = (options.payload && options.payload.variants_flat) || [];
+    var single = rows.length < 2;
+    if (!rows.length) rows = [{}]; // 沒有款式：一列代表整件商品
     var map = readIceMap(doc);
-    var records = {}; // index → { base, promo, same_as_previous }
+    var records = {}; // index → { base, promo, same_as_previous, waited }
+    var typed = {};   // index → { base, typed: true }，使用者手填，優先於讀到的
     var issues = {};  // index → "promo_only" | "no_price"
     var selection = { state: "waiting", index: -1 };
     var settled = null; // 這次選中後，最後一次收下的結果
     var changedAt = 0, stableSince = 0;
     var beforeKey = null, previousKey = null;
+    var rushed = false;   // 上一款還沒讀完就換款：它的價格可能晚到，這一款要等久一點
+    var sampled = false;  // 這次選中後已經量過頁面多快換價
+    var samples = 0, slowest = 0;
+
+    function sameWait() {
+      if (rushed) return SAME_WAIT_SLOW_MS;
+      if (slowest > FAST_LATENCY_MS) return Math.min(SAME_WAIT_SLOW_MS, Math.max(SAME_WAIT_MS, slowest + 500));
+      return samples >= FAST_SAMPLES ? SAME_WAIT_FAST_MS : SAME_WAIT_MS;
+    }
+
+    /** 量到這一頁換價要多久；比之前以為的慢，就收回當時等不夠久的「同價」紀錄。 */
+    function learnLatency(latency) {
+      if (rushed || latency > MAX_LATENCY_MS) return;
+      if (!sampled) samples++;
+      sampled = true;
+      if (latency <= slowest) return;
+      slowest = latency;
+      Object.keys(records).forEach(function (index) {
+        if (!records[index].same_as_previous || records[index].waited >= latency) return;
+        delete records[index];
+        if (Number(index) === selection.index) settled = null;
+      });
+    }
 
     function tick() {
       var time = now();
       var next = resolveSelectedRow(doc, host, rows, map);
       var reading = Cap.adapters.taobaoReadPrice(doc, host);
       var key = priceKey(reading);
+      var hasPrice = positive(reading.base) || positive(reading.promo);
       if (next.index !== selection.index) {
+        rushed = selection.index >= 0 && !settled && time - changedAt < SAME_WAIT_MS;
+        sampled = false;
         changedAt = time;
         stableSince = time;
         beforeKey = previousKey;
         settled = null;
+        if (selection.index >= 0 && hasPrice && key !== beforeKey) learnLatency(0);
       } else if (key !== previousKey) {
         stableSince = time;
+        if (hasPrice && key !== beforeKey) learnLatency(time - changedAt);
       }
       selection = next;
       previousKey = key;
@@ -245,14 +304,15 @@
       var index = selection.index;
       if (index < 0 || !needsPrice(rows[index])) return;
       var same = key === beforeKey;
-      if (time - stableSince < STABLE_MS) return;
-      if (same && time - changedAt < SAME_PRICE_WAIT_MS) return;
+      if (time - stableSince < (rushed || !positive(reading.base) ? CAREFUL_STABLE_MS : STABLE_MS)) return;
+      if (same && time - changedAt < sameWait()) return;
       if (isRange(reading)) return;
       if (positive(reading.base)) {
         records[index] = {
           base: Number(reading.base),
           promo: positive(reading.promo) ? Number(reading.promo) : null,
-          same_as_previous: same
+          same_as_previous: same,
+          waited: time - changedAt
         };
         delete issues[index];
         settled = "recorded";
@@ -264,8 +324,20 @@
       }
     }
 
+    /** 手填一款的價格；空白＝取消手填。回傳 false＝看不懂。 */
+    function setTyped(index, text) {
+      delete typed[index];
+      if (!String(text || "").trim()) return true;
+      var value = parseTyped(text);
+      if (value == null || !needsPrice(rows[index])) return false;
+      typed[index] = { base: value, promo: null, typed: true };
+      return true;
+    }
+
     function currentState() {
+      if (single) return typed[0] ? "typed" : "single";
       if (selection.index < 0) return selection.state;
+      if (typed[selection.index]) return "typed";
       var row = rows[selection.index];
       if (isSoldOut(row)) return "sold_out";
       if (!needsPrice(row)) return "has_price";
@@ -284,7 +356,11 @@
             priced++;
             status = "has_price";
             base = Number(row.cny_price);
-          } else if (records[index]) {
+          } else if (typed[index]) {
+            recorded++;
+            status = "typed";
+            base = typed[index].base;
+          } else if (records[index] && !single) {
             recorded++;
             status = "recorded";
             base = records[index].base;
@@ -292,20 +368,21 @@
             status = "missing";
           }
         }
-        return { label: labelFor(row), base: base, status: status };
+        return { label: labelFor(row) || "整件商品", base: base, status: status };
       });
       var state = currentState();
-      var record = state === "recorded" ? records[selection.index] : null;
+      var at = single ? 0 : selection.index;
+      var record = state === "typed" ? typed[at] : state === "recorded" ? records[at] : null;
       return {
         total: total,
         done: recorded + priced,
         recorded: recorded,
         current: {
           state: state,
-          rowIndex: selection.index < 0 ? null : selection.index,
+          rowIndex: at < 0 ? null : at,
           base: record ? record.base : null,
           promo: record ? record.promo : null,
-          same_as_previous: record ? record.same_as_previous : false
+          same_as_previous: !!(record && record.same_as_previous)
         },
         rows: list
       };
@@ -314,7 +391,10 @@
     return {
       tick: tick,
       snapshot: snapshot,
-      applyTo: function (payload) { return applyRecords(payload, records, issues); }
+      setTyped: setTyped,
+      applyTo: function (payload) {
+        return applyRecords(payload, single ? typed : Object.assign({}, records, typed), issues);
+      }
     };
   }
 

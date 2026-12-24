@@ -150,7 +150,7 @@ const OWNER = { userId: "u1", receivedAt: "2026-12-22T00:00:00Z" };
 console.log("verify-capture-record");
 console.log("\n[R] lib/recordPrices.js");
 
-await check("R01 需要記價的判斷：非淘寶、單款、全部已有價、售完都不算", () => {
+await check("R01 需要記價的判斷：非淘寶、全部已有價、售完都不算；單款只有整件沒價格才算", () => {
   const { payload } = makePage();
   assert.equal(Cap.countRowsNeedingPrice(payload), 4);
   payload.variants_flat[0].source_stock_status = "sold_out";
@@ -160,6 +160,9 @@ await check("R01 需要記價的判斷：非淘寶、單款、全部已有價、
   assert.equal(Cap.countRowsNeedingPrice(payload), 2);
   assert.equal(Cap.countRowsNeedingPrice({ ...payload, source_platform: "shopee" }), 0);
   assert.equal(Cap.countRowsNeedingPrice({ ...payload, variants_flat: payload.variants_flat.slice(3) }), 0);
+  for (const variants_flat of [undefined, [], payload.variants_flat.slice(3)]) {
+    assert.equal(Cap.countRowsNeedingPrice({ ...payload, price_cny: undefined, variants_flat }), 1);
+  }
 });
 
 await check("R02 兩軸逐款記到正確價格", () => {
@@ -199,13 +202,13 @@ await check("R04 價格慢 900ms 才換：記到的是新價", () => {
   assert.equal(rec.run(1000).current.base, 21);
 });
 
-await check("R05 同價款滿 2 秒才收，並標記跟上一款同價", () => {
+await check("R05 同價款滿 1 秒才收，並標記跟上一款同價", () => {
   const page = makePage();
   const rec = recorderFor(page);
   take(page, rec, "黑色", "S", 20);
   page.pick("M");
-  assert.equal(rec.run(2000).current.state, "reading");
-  const snap = rec.run(400);
+  assert.equal(rec.run(1000).current.state, "reading"); // 選中後才開始算
+  const snap = rec.run(200);
   assert.equal(snap.current.state, "recorded");
   assert.equal(snap.current.base, 20);
   assert.equal(snap.current.same_as_previous, true);
@@ -254,10 +257,95 @@ await check("R07b 價格旁有倒數計時：舊價不會提早被收，真價�
   page.pick("黑色"); page.pick("S"); page.price(20, 19);
   assert.equal(run(2400).current.base, 20);
   page.pick("M");
-  assert.equal(run(1600).current.state, "reading"); // 畫面還是舊價 20
+  assert.equal(run(1000).current.state, "reading"); // 畫面還是舊價 20
   page.price(21, 20);
   assert.equal(run(1000).current.base, 21);
   assert.equal(recorder.snapshot().rows[0].base, 20);
+});
+
+await check("R07c 這一頁換價很快（量到 3 次）：同價款 0.6 秒就收", () => {
+  const page = makePage();
+  const rec = recorderFor(page);
+  for (const [color, size, base] of ALL) take(page, rec, color, size, base);
+  page.pick("S"); // 白 S，跟上一款（白 M）同價 31
+  assert.equal(rec.run(600).current.state, "reading");
+  assert.equal(rec.run(200).current.state, "recorded");
+});
+
+await check("R07d 發現這一頁換價比等待時間還慢：之前等不夠久的「同價」收回，等夠久的留著", () => {
+  const page = makePage();
+  const rec = recorderFor(page);
+  take(page, rec, "黑色", "S", 20);
+  page.pick("M"); assert.equal(rec.run(1200).rows[1].base, 20);      // 只等 1 秒就收
+  page.pick("白色"); assert.equal(rec.run(3000).rows[3].base, 20);   // 等了 3 秒
+  page.pick("S"); rec.run(1400); page.price(30, 29);                 // 白 S 過 1.4 秒才換價
+  const snap = rec.run(1000);
+  assert.deepEqual(snap.rows.map((r) => r.base), [20, null, 30, 20]);
+  page.pick("黑色"); page.pick("M");
+  assert.equal(rec.run(1800).current.state, "reading");              // 之後改等久一點
+});
+
+await check("R07e 上一款還沒讀完就換款：這一款用較久的等待", () => {
+  const page = makePage();
+  const rec = recorderFor(page);
+  take(page, rec, "黑色", "S", 20);
+  page.pick("M"); rec.run(400);
+  page.pick("白色"); page.price(21, 20);  // 可能是黑 M 晚到的價格
+  assert.equal(rec.run(600).current.state, "reading");
+  page.price(31, 30);
+  assert.equal(rec.run(1000).current.base, 31);
+});
+
+await check("M1 手填：看得懂的寫法都收、看不懂的不收、清空＝取消；優先於讀到的價格", () => {
+  const page = makePage();
+  const { recorder, run, out } = recorderFor(page);
+  for (const [text, base] of [["12.5", 12.5], ["¥12", 12], ["１２．５０", 12.5], [" 1,299 ", 1299]]) {
+    assert.equal(recorder.setTyped(1, text), true, text);
+    assert.equal(recorder.snapshot().rows[1].base, base);
+  }
+  for (const text of ["abc", "0", "-5", "12-15", "1,2", "12.345", "1.2.3"]) {
+    assert.equal(recorder.setTyped(1, text), false, text);
+    assert.equal(recorder.snapshot().rows[1].status, "missing");
+  }
+  recorder.setTyped(1, "50");
+  assert.equal(recorder.setTyped(1, ""), true);
+  assert.equal(recorder.snapshot().recorded, 0);
+  recorder.setTyped(1, "50");
+  page.pick("黑色"); page.pick("M"); page.price(21, 20); run(1000);
+  assert.equal(recorder.snapshot().current.state, "typed");
+  const row = out().variants_flat[1];
+  assert.deepEqual([row.cny_price, row.price_source, row.promo_price_cny], [50, "recorder.user_typed", null]);
+});
+
+await check("M2 有的讀、有的填 → 全部有價就不要求確認，網站照手填的當各款成本", () => {
+  const page = makePage();
+  const rec = recorderFor(page);
+  take(page, rec, "黑色", "S", 20);
+  ["21", "30", "31"].forEach((text, i) => rec.recorder.setTyped(i + 1, text));
+  const out = rec.out();
+  assert.equal(out.capture_meta.interact.requires_confirmation, false);
+  assert.equal(out.price_cny, 20);
+  const mapped = mapCaptureToDraftFields(out, OWNER);
+  assert.deepEqual(mapped.variantRows.map((row) => row.cny_price), [20, 21, 30, 31]);
+  assert.equal(mapped.rawCapture.server.price_requires_confirmation, false);
+});
+
+await check("M3 單款商品：沒有款式或只有一款，手填的就是商品價格；不從畫面記", () => {
+  for (const count of [0, 1]) {
+    const page = makePage();
+    page.payload.variants_flat = page.payload.variants_flat.slice(0, count);
+    delete page.payload.price_cny;
+    const { recorder, run, out } = recorderFor(page);
+    page.pick("黑色"); page.pick("S"); page.price(20, 19);
+    const before = run(1000);
+    assert.deepEqual([before.total, before.recorded, before.current.state], [1, 0, "single"]);
+    recorder.setTyped(0, "18.8");
+    assert.equal(recorder.snapshot().current.state, "typed");
+    const mapped = mapCaptureToDraftFields(out(), OWNER);
+    assert.equal(mapped.usedPricePlaceholder, false);
+    assert.equal(mapped.draftRow.cny_price, 18.8);
+    assert.equal(mapped.rawCapture.server.price_requires_confirmation, false);
+  }
 });
 
 await check("R08 「起」、價格區間、只有優惠價、讀不到：都不收", () => {
@@ -545,7 +633,7 @@ await check("C1 選擇面板多一顆、立即回 started、再按圖示回 acti
   assert.deepEqual({ ...(await h.start()) }, { __nestory_recording: "started" });
   assert.ok(h.panel());
   assert.equal(h.intervals.size, 1);
-  assert.equal(h.text("status"), "請點款式，看到「已記」再點下一款");
+  assert.equal(h.text("status"), "請點款式，看到「已記」再點下一款；也可以直接填");
   assert.equal(h.button("完成並送出").el.disabled, true);
   assert.deepEqual({ ...(await h.inject()) }, { __nestory_recording: "active" });
   assert.equal(h.text("status"), "正在記錄中");
@@ -611,6 +699,82 @@ await check("C3 外掛更新過（lastError／丟例外）→ 提示重新整理
   assert.equal(h.panel(), null);
   assert.equal(h.intervals.size, 0);
   assert.ok(h.toasts.includes("已取消記錄"));
+});
+
+await check("C5 每個未記的款式有欄位：填了就算、填錯擋下、記到的變文字、送出帶手填價", async () => {
+  const page = makePage();
+  const h = contentHarness(page);
+  await h.start();
+  const inputs = Array.from(h.panel().querySelectorAll("input"));
+  const type = (i, value) => {
+    inputs[i].value = value;
+    inputs[i].dispatchEvent(new (page.document.defaultView.Event)("input"));
+  };
+  assert.deepEqual(inputs.map((el) => el.getAttribute("aria-label"))[1], "黑色 / M 的人民幣價格");
+  type(1, "abc");
+  assert.equal(inputs[1].getAttribute("aria-invalid"), "true");
+  assert.equal(h.text("count"), "0／4 款");
+  type(2, "30.5");
+  assert.equal(h.text("count"), "1／4 款");
+  let focused = 0;
+  inputs[1].focus = () => { focused++; };
+  h.click("完成並送出");
+  assert.equal(h.sent.length, 0);
+  assert.equal(focused, 1);
+  assert.equal(h.text("error"), "「黑色 / M」填的價格看不懂，請只填數字");
+  type(1, "21");
+  page.pick("黑色"); page.pick("S"); page.price(20, 19); h.run(1000);
+  const row = inputs[0].closest(".row");
+  assert.equal(row.querySelector(".fill").hidden, true);
+  assert.equal(row.querySelector(".price").textContent, "¥20");
+  h.click("完成並送出");
+  assert.deepEqual(Array.from(h.sent[0].variants_flat, (v) => v.cny_price), [20, 21, 30.5, null]);
+  assert.ok(inputs.every((el) => el.disabled));
+});
+
+await check("C7 勾「先捲動」再記價：先捲、回頂端、才開面板；送出帶捲動後的詳情圖和實拍圖", async () => {
+  const page = makePage();
+  const h = contentHarness(page);
+  const calls = [];
+  Object.assign(h.ctx, { innerHeight: 800, scrollY: 0, scrollTo(arg) {
+    calls.push(arg.top);
+    h.ctx.scrollY = arg.top;
+    if (arg.top) page.later = { ...page.payload, detail_image_urls: ["a", "b", "c"], review_photos: { product_id: "9001", urls: ["p"] } };
+  } });
+  Object.defineProperty(page.document, "scrollingElement", { value: { scrollHeight: 2400 }, configurable: true });
+  h.ctx.setTimeout = (fn, ms) => (ms === 25000 ? 0 : setTimeout(fn, 0));
+  const result = h.inject();
+  await Promise.resolve();
+  page.document.getElementById("__nestory_capture_choice").querySelector("input").checked = true;
+  h.click("邊點邊記各款價格（4 款沒有價格）");
+  assert.equal(h.panel(), null);
+  assert.deepEqual({ ...(await result) }, { __nestory_recording: "started" });
+  assert.deepEqual(calls, [800, 1600, 0]);
+  assert.equal(h.sent.length, 0);
+  page.pick("黑色"); page.pick("S"); page.price(20, 19); h.run(1000);
+  h.click("完成並送出");
+  assert.deepEqual(Array.from(h.sent[0].detail_image_urls), ["a", "b", "c"]);
+  assert.deepEqual(Array.from(h.sent[0].review_photos.urls), ["p"]);
+  assert.equal(h.sent[0].variants_flat[0].cny_price, 20);
+});
+
+await check("C6 單款沒價格：選單是「填價格」，面板一列「整件商品」", async () => {
+  const page = makePage();
+  page.payload.variants_flat = [];
+  delete page.payload.price_cny;
+  const h = contentHarness(page);
+  h.inject();
+  await Promise.resolve();
+  h.click("填價格（這件沒有價格）");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(h.text("label"), "整件商品");
+  assert.equal(h.text("status"), "這件讀不到價格，請直接填");
+  h.run(400);
+  const input = h.panel().querySelector("input");
+  input.value = "18";
+  input.dispatchEvent(new (page.document.defaultView.Event)("input"));
+  h.click("完成並送出");
+  assert.equal(h.sent[0].price_cny, 18);
 });
 
 await check("C4 換到別的商品 → 停止、只剩關閉；只有 skuId 變不停", async () => {
@@ -732,12 +896,12 @@ await check("B4 沒寫入時加附註；有寫入或一般擷取不加", async (
 
 console.log("\n[G] 版本與註冊");
 
-await check("G1 版本 0.2.8、CAPTURE_BUILD、權限只多下載、記價程式不點不捲不發請求", () => {
+await check("G1 版本 0.2.10、CAPTURE_BUILD、權限只多下載、記價程式不點不捲不發請求", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.8");
+  assert.equal(manifest.version, "0.2.10");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
   assert.equal(manifest.content_scripts, undefined);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261223-review-photos");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261224-scroll-addon");
   assert.doesNotMatch(read("extension/lib/recordPrices.js"),
     /\.click\(|dispatchEvent|scrollTo|scrollIntoView|\bfetch\s*\(|XMLHttpRequest|sendBeacon|document\.cookie|setTimeout|setInterval|chrome\./);
 });

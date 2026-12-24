@@ -161,31 +161,34 @@ await check("W1 background.js 不再載入自動點選／自動捲動；記價�
   assert.ok(a > 0 && b > a && c > b, "順序不對");
 });
 
-await check("W2 capture.js：不自動捲動，只有使用者選「捲動載入」才捲", () => {
+await check("W2 capture.js：不自動捲動，只有使用者勾選「先捲動」才捲，預設不勾", () => {
   const cap = read("extension/content/capture.js");
   assert.ok(!cap.includes("autoScrollForLazyContent"));
   assert.ok(!cap.includes("capture_meta.auto_scroll"));
-  assert.ok(cap.includes('if (mode === "scroll") await loadDetailImages();'));
+  assert.ok(cap.includes("if (choice.scroll) await loadDetailImages();"));
+  assert.ok(cap.includes("scrollBox.checked = false;"));
   assert.ok(!cap.includes("等待 lazy-load 後仍偏少"), "舊警告文字要換掉");
 });
 
-await check("W3 版本 0.2.8、CAPTURE_BUILD、權限只多下載、沒有 content_scripts", () => {
+await check("W3 版本 0.2.10、CAPTURE_BUILD、權限只多下載、沒有 content_scripts", () => {
   const manifest = JSON.parse(read("extension/manifest.json"));
-  assert.equal(manifest.version, "0.2.8");
+  assert.equal(manifest.version, "0.2.10");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "storage", "downloads"]);
   assert.equal(manifest.content_scripts, undefined);
-  assert.equal(Cap.CAPTURE_BUILD, "capture-20261223-review-photos");
+  assert.equal(Cap.CAPTURE_BUILD, "capture-20261224-scroll-addon");
 });
 
 console.log("\n[E] 整段擷取（真的 capture.js，詳情圖要捲到才長出來）");
 
-/** Run capture.js and press the chooser button with this label. */
-async function capture(ctx, label) {
+/** Run capture.js, optionally tick the scroll box, and press the chooser button with this label. */
+async function capture(ctx, label, scroll = false) {
   const create = ctx.document.createElement.bind(ctx.document);
   const buttons = [];
+  let box = null;
   ctx.document.createElement = (tag) => {
     const el = create(tag);
     if (tag === "button") el.addEventListener = (_type, handler) => buttons.push({ el, handler });
+    if (tag === "input" && !box) box = el;
     return el;
   };
   // Page waits run at once; the chooser's 25s timeout never fires.
@@ -193,11 +196,12 @@ async function capture(ctx, label) {
   ctx.clearTimeout = () => {};
   const result = vm.runInNewContext(read("extension/content/capture.js"), ctx);
   await Promise.resolve();
+  if (scroll) box.checked = true;
   buttons.find((b) => b.el.textContent === label).handler({ isTrusted: true });
   return await result;
 }
 
-await check("E1 天貓頁：選「捲動載入詳情圖」→ 抓到 6 張、最後捲回 0", async () => {
+await check("E1 天貓頁：勾「先捲動載入詳情圖」再直接擷取 → 抓到 6 張、最後捲回 0", async () => {
   const { document } = parseHTML(`<html><body><div class="ItemTitle--x"><span class="mainTitle--y">测试商品</span></div>
 <div class="description--z"><div class="desc-root"><div class="descV8-container" id="lazy"></div></div></div></body></html>`);
   let height = 3200;
@@ -237,14 +241,14 @@ await check("E1 天貓頁：選「捲動載入詳情圖」→ 抓到 6 張、最
   };
   ctx.globalThis = ctx;
   ctx.window = ctx;
-  const payload = await capture(ctx, "捲動載入詳情圖後擷取");
+  const payload = await capture(ctx, "直接擷取", true);
   assert.ok(!payload.__nestory_error, JSON.stringify(payload));
   assert.equal(payload.detail_image_urls.length, 6);
   assert.ok(calls.some((y) => y >= 1500));
   assert.equal(calls[calls.length - 1], 0);
 });
 
-await check("E2 直接擷取 → 完全不捲動", async () => {
+await check("E2 沒勾選的直接擷取 → 完全不捲動", async () => {
   const { document } = parseHTML("<html><body><h1>x</h1></body></html>");
   let scrolled = 0;
   const ctx = {
@@ -257,7 +261,7 @@ await check("E2 直接擷取 → 完全不捲動", async () => {
   };
   ctx.globalThis = ctx;
   ctx.window = ctx;
-  const payload = await capture(ctx, "直接擷取（不捲動）");
+  const payload = await capture(ctx, "直接擷取");
   assert.ok(!payload.__nestory_cancelled && !payload.__nestory_error);
   assert.equal(scrolled, 0);
   assert.ok(!payload.capture_meta || payload.capture_meta.auto_scroll === undefined);

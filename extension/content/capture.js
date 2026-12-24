@@ -76,19 +76,22 @@
     return { __nestory_recording: "active" };
   }
 
-  // REVIEW-PHOTOS: same rule for an open photo panel (both panels use the bottom-left corner).
-  if (globalThis.__nestoryPhotoCollector) {
-    globalThis.__nestoryPhotoCollector.notifyActive();
-    return { __nestory_photos: "active" };
-  }
-
   var RELOAD_MESSAGE = "外掛剛更新過，請重新整理頁面再記一次";
 
+  /** REVIEW-PHOTOS: the worker saves these files and removes the list before sending to Nestory. */
+  function addPhotos(payload, earlier) {
+    if (typeof NestoryCap.collectReviewPhotos !== "function") return;
+    var photos = NestoryCap.collectReviewPhotos(document, location.href, earlier);
+    if (photos) payload.review_photos = photos;
+  }
+
   function buildNow() {
-    return NestoryCap.buildCapturePayload(document, {
+    var payload = NestoryCap.buildCapturePayload(document, {
       href: location.href,
       host: location.hostname
     });
+    addPhotos(payload);
+    return payload;
   }
 
   function warnSparseDetails(payload) {
@@ -97,7 +100,7 @@
         (payload.detail_image_urls || []).length < 5) {
       (payload.capture_meta.warnings_from_client ||
         (payload.capture_meta.warnings_from_client = [])).push(
-        "detail_image_urls: 詳情圖偏少，可選「捲動載入詳情圖後擷取」，或先手動捲到商品詳情再擷取"
+        "detail_image_urls: 詳情圖偏少，可勾選「先捲動載入詳情圖」，或先手動捲到商品詳情再擷取"
       );
     }
   }
@@ -149,7 +152,7 @@
     var shadow = host.attachShadow({ mode: "open" });
     make("style", "", [
       "*{box-sizing:border-box;}",
-      ".panel{display:flex;flex-direction:column;gap:8px;max-height:min(440px,60vh);padding:10px 14px;",
+      ".panel{display:flex;flex-direction:column;gap:8px;max-height:min(520px,70vh);padding:10px 14px;",
       "border-radius:10px;background:rgba(20,20,20,0.94);color:#fff;",
       "font:600 14px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;",
       "box-shadow:0 8px 24px rgba(0,0,0,0.24);}",
@@ -157,16 +160,28 @@
       ".head,.status,.remaining,.error,.actions{flex:none;}",
       ".status{height:2.9em;overflow:hidden;word-break:break-word;}",
       ".list{position:relative;color-scheme:dark;flex:1 1 auto;min-height:0;overflow-y:auto;}",
-      ".row{display:flex;justify-content:space-between;gap:8px;padding:4px 6px;border-radius:4px;}",
+      ".row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 6px;border-radius:4px;}",
+      ".fill{flex:none;display:flex;align-items:center;gap:4px;}",
+      ".fill[hidden],.price[hidden]{display:none;}",
+      ".fill input{box-sizing:border-box;width:84px;min-height:36px;padding:4px 8px;font:inherit;text-align:right;",
+      "border-radius:6px;background:transparent;color:#fff;border:1px solid rgba(255,255,255,0.35);}",
+      ".fill input::placeholder{color:rgba(255,255,255,0.62);}",
+      ".fill input[aria-invalid=true]{border-color:#ff8a80;}",
+      ".fill input:disabled{opacity:0.5;}",
       ".label{min-width:0;word-break:break-word;}",
       ".price{flex:none;}",
       ".actions{display:flex;gap:8px;}",
       "button{min-height:44px;flex:1;font:inherit;cursor:pointer;border-radius:6px;}",
       "button:focus-visible{outline:2px solid #fff;outline-offset:2px;}",
+      "input:focus-visible{outline:2px solid #fff;outline-offset:-2px;}",
       "button:disabled{opacity:0.5;cursor:default;}",
       ".primary{background:#fff;color:#141414;border:1px solid #fff;}",
       ".secondary{background:transparent;color:#fff;border:1px solid rgba(255,255,255,0.35);}"
     ].join(""), shadow);
+    // Typing a price must not trigger the shop page's keyboard shortcuts.
+    ["keydown", "keypress", "keyup"].forEach(function (type) {
+      host.addEventListener(type, function (event) { event.stopPropagation(); });
+    });
 
     var panel = make("div", "panel", "", shadow);
     panel.setAttribute("role", "group");
@@ -189,10 +204,25 @@
     close.hidden = true;
     errorLine.hidden = true;
 
-    var rowEls = recorder.snapshot().rows.map(function (row) {
+    var rowEls = recorder.snapshot().rows.map(function (row, index) {
       var el = make("div", "row", "", list);
       make("span", "label", row.label, el);
-      return { el: el, price: make("span", "price", "", el) };
+      var item = { el: el, label: row.label, price: make("span", "price", "", el) };
+      item.fill = make("label", "fill", "", el);
+      make("span", "", "¥", item.fill);
+      item.input = make("input", "", "", item.fill);
+      item.input.type = "text";
+      item.input.inputMode = "decimal";
+      item.input.maxLength = 12;
+      item.input.placeholder = "未記";
+      item.input.setAttribute("aria-label", row.label + " 的人民幣價格");
+      item.input.addEventListener("input", function () {
+        item.wrong = !recorder.setTyped(index, item.input.value);
+        item.input.setAttribute("aria-invalid", String(item.wrong));
+        failure = "";
+        render();
+      });
+      return item;
     });
 
     function setText(el, text) {
@@ -218,12 +248,14 @@
         if (current.same_as_previous) text += "，跟上一款同價";
         return text;
       }
-      if (current.state === "promo_only") return "這款只看到優惠價，沒有記";
-      if (current.state === "no_price") return "這款讀不到價格，沒有記";
-      if (current.state === "unmatched") return "對不到這個款式，沒有記";
+      if (current.state === "typed") return "已填：" + label + " ¥" + current.base;
+      if (current.state === "single") return "這件讀不到價格，請直接填";
+      if (current.state === "promo_only") return "這款只看到優惠價，原價請直接填";
+      if (current.state === "no_price") return "這款讀不到價格，請直接填";
+      if (current.state === "unmatched") return "對不到這個款式，請直接填";
       if (current.state === "sold_out") return "這款來源售完，不用記";
       if (current.state === "has_price") return "這款已有價格，不用記";
-      return "請點款式，看到「已記」再點下一款";
+      return "請點款式，看到「已記」再點下一款；也可以直接填";
     }
 
     function render() {
@@ -240,8 +272,13 @@
       snap.rows.forEach(function (row, index) {
         var item = rowEls[index];
         if (row.status === "missing") missing++;
-        setText(item.price, row.status === "sold_out" ? "售完"
-          : row.status === "missing" ? "未記" : "¥" + row.base);
+        // The price was read while something unreadable was typed: the read price is used.
+        var fillable = row.status === "missing" || row.status === "typed";
+        if (!fillable) item.wrong = false;
+        setHidden(item.fill, !fillable);
+        setHidden(item.price, fillable);
+        if (item.input.disabled !== (sending || stopped)) item.input.disabled = sending || stopped;
+        setText(item.price, row.status === "sold_out" ? "售完" : fillable ? "" : "¥" + row.base);
         var css =
           (index === snap.current.rowIndex ? "background:rgba(255,255,255,0.12);" : "") +
           (row.status === "missing" ? "color:rgba(255,255,255,0.62);" : "");
@@ -312,7 +349,15 @@
 
     function send() {
       if (sending || stopped || stopIfProductChanged()) return;
+      var wrong = rowEls.find(function (item) { return item.wrong; });
+      if (wrong) {
+        failure = "「" + wrong.label + "」填的價格看不懂，請只填數字";
+        render();
+        wrong.input.focus();
+        return;
+      }
       var out = recorder.applyTo(payload);
+      addPhotos(out, payload.review_photos);
       // The user may have scrolled while recording: take only new details and reviews.
       try {
         var later = buildNow();
@@ -363,12 +408,13 @@
         render();
       }
     };
-    timer = setInterval(step, 200);
+    timer = setInterval(step, 100);
     render();
     step();
   }
 
-  function chooseCaptureMode(recordCount, canCollectPhotos) {
+  /** Resolves { mode, scroll }. Scrolling is an add-on: it runs first, then the chosen mode as usual. */
+  function chooseCaptureMode(recordCount, single) {
     return new Promise(function (resolve) {
       var host = document.createElement("div");
       host.id = "__nestory_capture_choice";
@@ -390,19 +436,29 @@
       function finish(mode) {
         clearTimeout(timer);
         host.remove();
-        resolve(mode);
+        resolve({ mode: mode, scroll: scrollBox.checked });
       }
 
+      var scrollRow = document.createElement("label");
+      scrollRow.style.cssText = "display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;";
+      var scrollBox = document.createElement("input");
+      scrollBox.type = "checkbox";
+      scrollBox.checked = false;
+      scrollBox.style.cssText = "width:20px;height:20px;margin:0;flex:none;cursor:pointer;accent-color:#fff;";
+      var scrollText = document.createElement("span");
+      scrollText.textContent = "先捲動載入詳情圖";
+      scrollRow.appendChild(scrollBox);
+      scrollRow.appendChild(scrollText);
+      panel.appendChild(scrollRow);
+
       var options = [
-        ["direct", "直接擷取（不捲動）"],
-        ["scroll", "捲動載入詳情圖後擷取"],
+        ["direct", "直接擷取"],
         ["cancel", "取消"]
       ];
-      if (canCollectPhotos) {
-        options.splice(2, 0, ["photos", "收集評論實拍圖"]);
-      }
       if (recordCount > 0) {
-        options.unshift(["record", "邊點邊記各款價格（" + recordCount + " 款沒有價格）"]);
+        options.unshift(["record", single
+          ? "填價格（這件沒有價格）"
+          : "邊點邊記各款價格（" + recordCount + " 款沒有價格）"]);
       }
       options.forEach(function (option) {
         var button = document.createElement("button");
@@ -450,20 +506,15 @@
       recordCount = 0;
     }
 
-    var canCollectPhotos = typeof NestoryCap.canCollectPhotos === "function" && NestoryCap.canCollectPhotos();
-    var mode = await chooseCaptureMode(recordCount, canCollectPhotos);
+    var choice = await chooseCaptureMode(
+      recordCount, !!recordPayload && (recordPayload.variants_flat || []).length < 2
+    );
+    var mode = choice.mode;
     if (mode === "cancel" || mode === "expired") return { __nestory_cancelled: mode };
-    if (mode === "record") {
+    if (mode === "record" && !choice.scroll) {
       // Return right away: the MV3 worker must not wait for the user to finish.
       startRecording(recordPayload);
       return { __nestory_recording: "started" };
-    }
-
-    if (mode === "photos") {
-      var photoTitle = "";
-      try { photoTitle = buildNow().title; } catch (_e1) {}
-      await NestoryCap.startPhotoCollector(photoTitle);
-      return { __nestory_photos: "started" };
     }
 
     // A user can choose near the end of the panel's wait. Refresh the worker's
@@ -475,15 +526,22 @@
     } catch (_e) {}
 
     globalThis.__nestoryShowCaptureToast(
-      mode === "scroll" ? "⏳ 捲動載入詳情圖…" : "⏳ 擷取中…", "loading"
+      choice.scroll ? "⏳ 捲動載入詳情圖…" : "⏳ 擷取中…", "loading"
     );
     var payload;
     try {
-      if (mode === "scroll") await loadDetailImages();
+      if (choice.scroll) await loadDetailImages();
       payload = buildNow();
     } finally {
       // Read before returning to the top, in case the page virtualizes images.
-      if (mode === "scroll") window.scrollTo({ top: 0, behavior: "instant" });
+      if (choice.scroll) window.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    // Scrolled first, now record: the page is back at the top with details and photos already read.
+    if (mode === "record" && NestoryCap.countRowsNeedingPrice(payload) > 0) {
+      globalThis.__nestoryShowCaptureToast("詳情圖載入好了，可以開始記價格", "ok");
+      startRecording(payload);
+      return { __nestory_recording: "started" };
     }
 
     warnSparseDetails(payload);

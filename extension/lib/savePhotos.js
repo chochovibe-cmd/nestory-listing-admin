@@ -1,7 +1,7 @@
 /**
- * REVIEW-PHOTOS: save one buyer photo to Downloads/實拍圖收集/<name>（<product id>）.
- * Runs in the service worker only, one message per photo. On the owner's computer that folder
- * is a junction to Pictures\實拍圖收集. Loaded after saveVideo.js, whose helpers it reuses.
+ * REVIEW-PHOTOS: save the buyer photos of a captured page to Downloads/實拍圖收集/<name>（<product id>）.
+ * Runs in the service worker only. On the owner's computer that folder is a junction to
+ * Pictures\實拍圖收集. Loaded after saveVideo.js, whose helpers it reuses.
  */
 (function (root) {
   var FOLDER = "實拍圖收集";
@@ -9,6 +9,7 @@
   var POLL_MS = 500;
   var MAX_WAIT_MS = 120000;
   var MIN_BYTES = 2048;
+  var PARALLEL = 3;
   var shared = root.NestorySaveVideo;
 
   function wait(ms) {
@@ -73,13 +74,8 @@
     return { ok: false, reason: "下載太久" };
   }
 
-  /** Never throws: the panel must always get an answer. */
-  async function savePhoto(msg) {
+  async function saveOne(photo, name, productId) {
     try {
-      var photo = checkedPhoto(msg && msg.url);
-      var productId = String((msg && msg.product_id) || "");
-      if (!photo || !/^\d{1,20}$/.test(productId)) return { ok: false, reason: "不是評論圖片" };
-      var name = shared.safeName(msg.name);
       var number = await updateRecord(productId, function (record) {
         record.name = name;
         return record.next++;
@@ -100,5 +96,56 @@
     }
   }
 
-  root.NestorySavePhotos = { savePhoto: savePhoto };
+  // Photos being saved right now: a second capture of the same page must not save them twice.
+  var inFlight = Object.create(null);
+
+  /**
+   * `found` comes from NestoryCap.collectReviewPhotos. Returns { kind, line }, or null when
+   * there is nothing new to save. Photos saved before are skipped even if the file was deleted
+   * since: the owner deletes the ones they do not want.
+   * Never throws: a photo problem must not affect the product capture.
+   */
+  async function savePhotos(found, title) {
+    try {
+      var productId = String((found && found.product_id) || "");
+      if (!/^\d{1,20}$/.test(productId) || !Array.isArray(found.urls)) return null;
+      var photos = found.urls.map(checkedPhoto).filter(Boolean);
+      if (!photos.length) return null;
+      var data = await chrome.storage.local.get([STORE_KEY]);
+      var record = (data && data[STORE_KEY] && data[STORE_KEY][productId]) || {};
+      var savedBefore = record.keys || [];
+      var waiting = photos.filter(function (photo) {
+        if (savedBefore.indexOf(photo.key) !== -1 || inFlight[photo.key]) return false;
+        return (inFlight[photo.key] = true);
+      });
+      if (!waiting.length) return null;
+
+      // Keep using the folder this product already has, even if the shop changed the title.
+      var name = record.name || shared.safeName(Array.from(String(title || "").trim()).slice(0, 20).join(""));
+      var total = waiting.length;
+      var failed = [];
+      async function worker() {
+        while (waiting.length) {
+          var photo = waiting.shift();
+          var result = await saveOne(photo, name, productId);
+          delete inFlight[photo.key];
+          if (!result.ok) failed.push(result.reason);
+        }
+      }
+      var workers = [];
+      for (var i = 0; i < PARALLEL; i++) workers.push(worker());
+      await Promise.all(workers);
+
+      var parts = [];
+      if (total > failed.length) parts.push("已存 " + (total - failed.length) + " 張實拍圖到「" + FOLDER + "」");
+      if (failed.length) {
+        parts.push(failed.length + " 張實拍圖沒存成功（" + failed[0] + "），再擷取一次會補存");
+      }
+      return { kind: failed.length ? "warn" : "ok", line: parts.join("，") };
+    } catch (err) {
+      return { kind: "warn", line: "實拍圖沒存成功（" + ((err && err.message) || String(err)) + "）" };
+    }
+  }
+
+  root.NestorySavePhotos = { savePhotos: savePhotos };
 })(typeof self !== "undefined" ? self : globalThis);

@@ -30,11 +30,17 @@ const CDN = "https://gw.alicdn.com/bao/uploaded/i2/";
 const A = "O1CN01eCl7ZBybINI68gFc_!!4611686018427381407-0-rate.jpg";
 const DONE = { state: "complete", mime: "image/jpeg", fileSize: 1.8e6 };
 
-function collector(href = PAGE) {
-  const ctx = { URL, location: new URL(href) };
+function collector() {
+  const ctx = { URL };
   vm.createContext(ctx);
   vm.runInContext(read("extension/lib/collectPhotos.js"), ctx);
   return ctx.NestoryCap;
+}
+const image = (src, dataSrc = null, currentSrc = "") =>
+  ({ src, currentSrc, getAttribute: (name) => (name === "data-src" ? dataSrc : null) });
+function collect(images, href = PAGE, earlier) {
+  const found = collector().collectReviewPhotos({ images }, href, earlier);
+  return found && { product_id: found.product_id, urls: Array.from(found.urls) };
 }
 
 function worker(outcome = () => DONE) {
@@ -55,8 +61,10 @@ function worker(outcome = () => DONE) {
   vm.createContext(ctx);
   vm.runInContext(read("extension/lib/saveVideo.js"), ctx);
   vm.runInContext(read("extension/lib/savePhotos.js"), ctx);
-  const save = async (url, name = "米菲拍拍燈", product_id = "1048595732857") =>
-    ({ ...(await ctx.NestorySavePhotos.savePhoto({ url, name, product_id })) });
+  const save = async (urls, title = "米菲拍拍燈", product_id = "1048595732857") => {
+    const out = await ctx.NestorySavePhotos.savePhotos({ product_id, urls: [].concat(urls) }, title);
+    return out && { ...out };
+  };
   return { state, save };
 }
 
@@ -88,75 +96,108 @@ await check("C3 主圖、頭像、圖示、別的網站、空值都不收", () =
   ]) assert.equal(reviewPhotoFrom(src, PAGE), null, String(src));
 });
 
-await check("C4 只在有商品編號的淘寶／天貓頁提供", () => {
-  assert.equal(collector().canCollectPhotos(), true);
-  assert.equal(collector("https://item.taobao.com/item.htm?id=1").canCollectPhotos(), true);
-  assert.equal(collector("https://detail.tmall.com/item.htm").canCollectPhotos(), false);
-  assert.equal(collector("https://shopee.tw/x?id=1").canCollectPhotos(), false);
-  assert.equal(collector("https://nottaobao.com/?id=1").canCollectPhotos(), false);
+await check("C4 收頁面上所有評論圖：去重、還沒捲到的（data-src）也收、先前看過的保留", () => {
+  const B = A.replace("eCl7", "bbbb"), C = A.replace("eCl7", "cccc");
+  const images = [
+    image(CDN + A + "_960x960.jpg_.webp"), image(CDN + A + "_400x400.jpg"),
+    image("data:image/gif;base64,AA", "//gw.alicdn.com/bao/uploaded/i2/" + B + "_400x400.jpg"),
+    image(CDN + "main-0-item_pic.jpg")
+  ];
+  assert.deepEqual(collect(images), { product_id: "1048595732857", urls: [CDN + A, CDN + B] });
+  const earlier = { product_id: "1048595732857", urls: [CDN + C, CDN + A] };
+  assert.deepEqual(collect(images, PAGE, earlier).urls, [CDN + C, CDN + A, CDN + B]);
+  assert.deepEqual(collect(images, PAGE.replace("1048", "9"), earlier).urls, [CDN + A, CDN + B]); // 別的商品
+});
+
+await check("C5 只在有商品編號的淘寶／天貓頁收", () => {
+  const images = [image(CDN + A)];
+  assert.equal(collect(images, "https://item.taobao.com/item.htm?id=1").urls.length, 1);
+  assert.deepEqual(collect([]).urls, []);
+  for (const href of ["https://detail.tmall.com/item.htm", "https://shopee.tw/x?id=1", "https://nottaobao.com/?id=1", "x"]) {
+    assert.equal(collect(images, href), null, href);
+  }
 });
 
 console.log("\n[S] 存檔");
+const B = A.replace("eCl7", "zzzz");
+const saved = (n) => ({ kind: "ok", line: "已存 " + n + " 張實拍圖到「實拍圖收集」" });
 
-await check("S1 存進「名稱（商品編號）」、連號、不跳另存視窗、記住存過的圖和名稱", async () => {
+await check("S1 存進「名稱（商品編號）」、連號、不跳另存視窗", async () => {
   const h = worker();
-  const B = A.replace("eCl7", "zzzz");
-  assert.deepEqual(await Promise.all([h.save(CDN + A), h.save(CDN + B)]), [{ ok: true }, { ok: true }]);
+  assert.deepEqual(await h.save([CDN + A, CDN + B]), saved(2));
   assert.deepEqual(h.state.asked.map((a) => a.filename).sort(), [
     "實拍圖收集/米菲拍拍燈（1048595732857）/米菲拍拍燈_01.jpg",
     "實拍圖收集/米菲拍拍燈（1048595732857）/米菲拍拍燈_02.jpg"
   ]);
   assert.ok(h.state.asked.every((a) => a.saveAs === false && a.conflictAction === "uniquify"));
-  const record = h.state.store.savedReviewPhotos["1048595732857"];
-  assert.equal(record.name, "米菲拍拍燈");
-  assert.deepEqual(record.keys.toSorted(), [A, B].toSorted());
+  assert.deepEqual(h.state.store.savedReviewPhotos["1048595732857"].keys.toSorted(), [A, B].toSorted());
 });
 
-await check("S2 名稱去掉不能用的字、不能跳出資料夾；空名稱有預設", async () => {
+await check("S2 再擷取：存過的跳過、只存新的、沿用同一個資料夾；都存過或沒有圖就不出聲", async () => {
   const h = worker();
-  await h.save(CDN + A, "../..\\a:b?");
-  await h.save(CDN + A, "  ");
-  assert.equal(h.state.asked[0].filename, "實拍圖收集/a b（1048595732857）/a b_01.jpg");
-  assert.equal(h.state.asked[1].filename, "實拍圖收集/商品（1048595732857）/商品_02.jpg");
+  await h.save(CDN + A);
+  assert.equal(await h.save(CDN + A), null);
+  assert.equal(await h.save([]), null);
+  assert.deepEqual(await h.save([CDN + A, CDN + B], "淘寶改了標題"), saved(1));
+  assert.equal(h.state.asked.length, 2);
+  assert.equal(h.state.asked[1].filename, "實拍圖收集/米菲拍拍燈（1048595732857）/米菲拍拍燈_02.jpg");
 });
 
-await check("S3 不是評論圖、不是 https、商品編號不對：不下載", async () => {
+await check("S3 還在存的時候又擷取一次：同一張不會存兩份", async () => {
+  const h = worker();
+  const [first, second] = await Promise.all([h.save([CDN + A, CDN + B]), h.save([CDN + A, CDN + B])]);
+  assert.deepEqual([first, second].filter(Boolean), [saved(2)]);
+  assert.equal(h.state.asked.length, 2);
+});
+
+await check("S4 名稱去掉不能用的字、不能跳出資料夾、取標題前 20 字；空標題有預設", async () => {
+  const names = [];
+  for (const title of ["../..\\a:b?", "  ", "一二三四五六七八九十".repeat(3)]) {
+    const h = worker();
+    await h.save(CDN + A, title);
+    names.push(h.state.asked[0].filename.split("/")[1]);
+  }
+  assert.deepEqual(names, ["a b（1048595732857）", "商品（1048595732857）", "一二三四五六七八九十".repeat(2) + "（1048595732857）"]);
+});
+
+await check("S5 不是評論圖、不是 https、商品編號不對：不下載", async () => {
   const h = worker();
   for (const args of [["https://evil.com/" + A], [CDN + "setup.exe"], [CDN.replace("https", "http") + A],
-    [CDN + A, "x", "../1"], [CDN + A, "x", ""]]) {
-    assert.deepEqual(await h.save(...args), { ok: false, reason: "不是評論圖片" });
-  }
+    [CDN + A, "x", "../1"], [CDN + A, "x", ""]]) assert.equal(await h.save(...args), null);
   assert.equal(h.state.asked.length, 0);
 });
 
-await check("S4 失敗不記成存過；拿到網頁或太小的檔會移除", async () => {
-  const refused = worker(() => ({ state: "interrupted", error: "SERVER_FORBIDDEN" }));
-  assert.deepEqual(await refused.save(CDN + A), { ok: false, reason: "網站拒絕下載" });
-  assert.deepEqual(refused.state.store.savedReviewPhotos["1048595732857"].keys, []);
+await check("S6 失敗不記成存過，再擷取會補存；拿到網頁或太小的檔會移除", async () => {
+  let bad = true;
+  const h = worker(() => (bad ? { state: "interrupted", error: "SERVER_FORBIDDEN" } : DONE));
+  assert.deepEqual(await h.save(CDN + A),
+    { kind: "warn", line: "1 張實拍圖沒存成功（網站拒絕下載），再擷取一次會補存" });
+  bad = false;
+  assert.deepEqual(await h.save(CDN + A), saved(1));
   for (const wrong of [{ mime: "text/html" }, { fileSize: 300 }]) {
-    const h = worker(() => ({ ...DONE, ...wrong }));
-    assert.deepEqual(await h.save(CDN + A), { ok: false, reason: "拿到的不是圖片" });
-    assert.deepEqual(h.state.removed, [0]);
+    const w = worker(() => ({ ...DONE, ...wrong }));
+    assert.ok((await w.save(CDN + A)).line.includes("拿到的不是圖片"));
+    assert.deepEqual(w.state.removed, [0]);
   }
 });
 
-await check("S5 太久沒好：取消，不留在背景重複存", async () => {
+await check("S7 太久沒好：取消，不留在背景重複存", async () => {
   const h = worker(() => ({ state: "in_progress" }));
-  assert.deepEqual(await h.save(CDN + A), { ok: false, reason: "下載太久" });
+  assert.ok((await h.save(CDN + A)).line.includes("下載太久"));
   assert.deepEqual(h.state.cancelled, [0]);
 });
 
 console.log("\n[G] 註冊與界線");
 
-await check("G1 不點、不捲、不向商店發請求；沒有新權限；已註冊", () => {
-  const panel = read("extension/lib/collectPhotos.js");
-  assert.ok(!/\.click\(|scrollTo|scrollBy|scrollIntoView|scrollTop|fetch\(|XMLHttpRequest|userName|avatar--/.test(panel));
+await check("G1 不點、不捲、不向商店發請求；沒有新權限；沒有另外的選項", () => {
+  const page = read("extension/lib/collectPhotos.js");
+  assert.ok(!/\.click\(|scrollTo|scrollBy|scrollIntoView|scrollTop|fetch\(|XMLHttpRequest|userName|avatar--|createElement/.test(page));
   assert.deepEqual(JSON.parse(read("extension/manifest.json")).permissions, ["activeTab", "scripting", "storage", "downloads"]);
   const bg = read("extension/background.js");
   const files = bg.slice(bg.indexOf("CAPTURE_FILES = ["), bg.indexOf("];"));
   assert.ok(files.includes("lib/collectPhotos.js") && !files.includes("savePhotos"));
   assert.ok(bg.indexOf('importScripts("lib/saveVideo.js")') < bg.indexOf('importScripts("lib/savePhotos.js")'));
-  assert.ok(read("extension/content/capture.js").includes('["photos", "收集評論實拍圖"]'));
+  assert.ok(!read("extension/content/capture.js").includes("收集評論實拍圖"));
   assert.ok(read("scripts/verify-all.mjs").includes("scripts/verify-review-photos.mjs"));
 });
 
